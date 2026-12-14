@@ -1,0 +1,14 @@
+Screen Recorder uses a separate unmodified FFmpeg executable obtained from
+the imageio-ffmpeg 0.6.0 platform wheel. The Windows build is FFmpeg 7.1
+Essentials by gyan.dev. Run ffmpeg -version for its build configuration
+and ffmpeg -L for licensing information. See COPYING-FFmpeg.txt.
+
+https://pypi.org/project/imageio-ffmpeg/0.6.0/
+https://github.com/imageio/imageio-ffmpeg/tree/v0.6.0
+https://www.gyan.dev/ffmpeg/builds/
+https://ffmpeg.org/releases/
+https://code.videolan.org/videolan/x264
+
+This local build is for testing. Before redistributing an archive, supply
+the corresponding source for the bundled binaries and third-party notices
+for the target build. Rust dependency versions are pinned in Cargo.lock.

@@ -1,0 +1,29 @@
+name: Desktop builds
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libclang-dev libv4l-dev libudev-dev libxcb1-dev libxkbcommon-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libwayland-dev libx11-dev
+      - run: python -m pip install imageio-ffmpeg==0.6.0
+      - run: python scripts/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recorder-${{ matrix.os }}
+          path: dist/*.zip
