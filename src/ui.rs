@@ -1,7 +1,11 @@
 use crate::{
     controls::shortcut,
     encode,
-    video::{self, Feed, Picture},
+    video::{
+        self,
+        camera::{self, Cause, Status},
+        Feed, Picture,
+    },
     App, Source, State,
 };
 use eframe::egui::{Color32 as C, *};
@@ -13,12 +17,14 @@ const PURPLE: C = C::from_rgb(87, 73, 200);
 const RED: C = C::from_rgb(218, 44, 65);
 const SOFT: C = C::from_rgb(239, 239, 248);
 const GREEN: C = C::from_rgb(12, 143, 106);
+const AMBER: C = C::from_rgb(142, 104, 0);
+const ORANGE: C = C::from_rgb(172, 74, 0);
 pub fn style(ctx: &Context) {
     let mut v = Visuals::light();
     v.panel_fill = C::WHITE;
     v.override_text_color = Some(INK);
     v.selection.bg_fill = PURPLE;
-    v.selection.stroke = Stroke::new(1.5, C::WHITE);
+    v.selection.stroke = Stroke::new(1.5_f32, C::WHITE);
     v.widgets.inactive.bg_fill = SOFT;
     v.widgets.inactive.weak_bg_fill = SOFT;
     v.widgets.hovered.weak_bg_fill = C::from_rgb(227, 226, 248);
@@ -88,6 +94,146 @@ fn draw_image(p: &Painter, id: TextureId, r: Rect) {
         C::WHITE,
     );
 }
+
+fn preview_without_screen(
+    p: &Painter,
+    r: Rect,
+    waiting: bool,
+    camera: Option<(TextureId, video::Size)>,
+) {
+    let prompt = if waiting {
+        "Waiting for preview…"
+    } else {
+        "Choose a screen or window above"
+    };
+    let caption = if let Some((id, (a, b))) = camera {
+        let area = Rect::from_min_max(r.min, r.max - vec2(0., 30.));
+        let ratio = (area.width() / a as f32).min(area.height() / b as f32);
+        draw_image(
+            p,
+            id,
+            Rect::from_center_size(area.center(), vec2(a as f32, b as f32) * ratio),
+        );
+        r.center_bottom() - vec2(0., 15.)
+    } else {
+        let c = r.center() - vec2(0., 20.);
+        let col = C::from_rgb(171, 164, 250);
+        let stroke = Stroke::new(2_f32, col);
+        p.rect_stroke(
+            Rect::from_center_size(c, vec2(54., 35.)),
+            5,
+            stroke,
+            StrokeKind::Inside,
+        );
+        p.line_segment([c + vec2(0., 17.), c + vec2(0., 24.)], stroke);
+        p.line_segment([c + vec2(-10., 25.), c + vec2(10., 25.)], stroke);
+        p.circle_filled(c, 6., col);
+        r.center() + vec2(0., 32.)
+    };
+    p.text(
+        caption,
+        Align2::CENTER_CENTER,
+        prompt,
+        FontId::proportional(15.),
+        C::WHITE,
+    );
+}
+
+fn camera_settings() -> std::io::Result<()> {
+    #[cfg(windows)]
+    return open::that_detached("ms-settings:privacy-webcam");
+    #[cfg(target_os = "macos")]
+    return open::that_detached(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+    );
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("gnome-control-center")
+        .arg("camera")
+        .spawn()
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
+}
+
+fn camera_help(cause: Cause) -> &'static str {
+    match cause {
+        #[cfg(windows)]
+        Cause::Denied => "In Settings, turn on Camera access and Let desktop apps access your camera.",
+        #[cfg(target_os = "macos")]
+        Cause::Denied => "In System Settings, open Privacy & Security, then Camera. Allow Screen Recorder and reopen it after recording.",
+        #[cfg(target_os = "linux")]
+        Cause::Denied => "Check camera permissions in your desktop privacy settings and access to /dev/video devices.",
+        Cause::Busy => "Close other apps or browser tabs using the webcam, then retry.",
+        Cause::Missing | Cause::Disconnected => "Check the cable or reconnect the webcam. The recorder checks again automatically.",
+        Cause::Format | Cause::TryingFormat => "The recorder tries the default format if the preferred format fails. Check the webcam driver's supported video modes.",
+        Cause::Stalled => "Check the connection. If the driver is blocked, a retry must wait for it to respond.",
+        Cause::Unknown | Cause::Interrupted => "Check the connection and camera driver. The device did not report a specific cause.",
+    }
+}
+
+fn camera_status(ui: &mut Ui, feed: &Feed, details: &mut bool, setup: bool) {
+    let status = feed.camera_status();
+    if !matches!(status, Status::Issue(_)) {
+        *details = false;
+    }
+    match status {
+        Status::Starting => {
+            ui.colored_label(AMBER, "Starting webcam…");
+        }
+        Status::Connected(name) if setup => {
+            let name = if name.is_empty() { "Webcam" } else { &name };
+            let label = format!("{name} connected");
+            ui.add(Label::new(RichText::new(&label).color(GREEN)).truncate())
+                .on_hover_text(label);
+        }
+        Status::Connected(_) => {}
+        Status::Issue(error) => {
+            let color = match error.cause {
+                Cause::Denied | Cause::Missing | Cause::Unknown => RED,
+                _ => ORANGE,
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(color, error.cause.message());
+                if error.cause == Cause::Denied && ui.link("Open camera settings").clicked() {
+                    if let Err(e) = camera_settings() {
+                        crate::diagnostic(&format!("Opening camera settings: {e}"));
+                        *details = true;
+                    }
+                }
+                if feed.retry_pending() {
+                    ui.label(muted("Retry queued"));
+                } else if error.cause != Cause::TryingFormat && ui.link("Retry").clicked() {
+                    feed.retry_camera();
+                }
+                if ui.link("View details").clicked() {
+                    *details = true;
+                }
+            });
+            Window::new("Webcam details")
+                .open(details)
+                .collapsible(false)
+                .default_width(345.)
+                .vscroll(true)
+                .show(ui.ctx(), |ui| {
+                    let name = feed.camera_name();
+                    if !name.is_empty() {
+                        ui.strong(name);
+                    }
+                    ui.colored_label(color, error.cause.message());
+                    ui.label(camera_help(error.cause));
+                    ui.label(muted("Screen recording can continue without the webcam."));
+                    ui.separator();
+                    ui.add(
+                        Label::new(RichText::new(error.detail).monospace().size(12.))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+        }
+    }
+}
 impl App {
     fn browse(&mut self, window: bool) {
         self.filter.clear();
@@ -104,7 +250,7 @@ impl App {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(28., 32.), Sense::hover());
             ui.painter()
-                .circle_stroke(r.center(), 12., Stroke::new(2.8, RED));
+                .circle_stroke(r.center(), 12., Stroke::new(2.8_f32, RED));
             ui.painter().circle_filled(r.center(), 7., RED);
             ui.label(RichText::new("Screen Recorder").size(21.).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -116,6 +262,11 @@ impl App {
                     let dir = encode::folder();
                     let _ = std::fs::create_dir_all(&dir);
                     self.open(&dir)
+                }
+                if let Some(updates) = &mut self.updates {
+                    updates.indicator(ui);
+                } else {
+                    ui.label(muted(format!("v{}", crate::updates::VERSION)));
                 }
             });
         });
@@ -171,29 +322,7 @@ impl App {
             .as_ref()
             .and_then(|f| self.textures[1].update(ui, f, 480));
         let Some((id, size)) = screen else {
-            let c = r.center() - vec2(0., 20.);
-            let col = C::from_rgb(171, 164, 250);
-            let stroke = Stroke::new(2., col);
-            p.rect_stroke(
-                Rect::from_center_size(c, vec2(54., 35.)),
-                5,
-                stroke,
-                StrokeKind::Inside,
-            );
-            p.line_segment([c + vec2(0., 17.), c + vec2(0., 24.)], stroke);
-            p.line_segment([c + vec2(-10., 25.), c + vec2(10., 25.)], stroke);
-            p.circle_filled(c, 6., col);
-            p.text(
-                r.center() + vec2(0., 32.),
-                Align2::CENTER_CENTER,
-                if self.source.is_some() {
-                    "Waiting for preview…"
-                } else {
-                    "Choose a screen or window above"
-                },
-                FontId::proportional(15.),
-                C::WHITE,
-            );
+            preview_without_screen(&p, r, self.source.is_some(), camera);
             return false;
         };
         let (a, b) = video::canvas(size);
@@ -227,11 +356,11 @@ impl App {
                 o.x = ((x as f32 + d.x) / (a - w).max(1) as f32).clamp(0., 1.);
                 o.y = ((y as f32 + d.y) / (b - h).max(1) as f32).clamp(0., 1.);
             }
-            p.rect_stroke(bounds, 1, Stroke::new(1., C::WHITE), StrokeKind::Inside);
+            p.rect_stroke(bounds, 1, Stroke::new(1_f32, C::WHITE), StrokeKind::Inside);
             p.circle_filled(grip.center(), 5., PURPLE);
-            p.circle_stroke(grip.center(), 5., Stroke::new(1.5, C::WHITE));
+            p.circle_stroke(grip.center(), 5., Stroke::new(1.5_f32, C::WHITE));
         }
-        self.camera.is_none() || camera.is_some()
+        true
     }
     fn volume(&mut self, ui: &mut Ui, i: usize) {
         let mut level = self.prefs.levels[i];
@@ -344,9 +473,10 @@ impl App {
             {
                 if let Some(cam) = self.camera.take() {
                     cam.stop();
+                    self.camera_details = false;
                     self.textures[1] = Default::default()
                 } else {
-                    self.camera = Some(video::webcam())
+                    self.camera = Some(camera::webcam())
                 }
             }
         });
@@ -357,6 +487,13 @@ impl App {
                 ui.label(muted("Under 60 MB per clip"));
             });
         });
+        if let Some(feed) = &self.camera {
+            camera_status(ui, feed, &mut self.camera_details, true);
+        }
+        let warning = self.warning();
+        if !warning.is_empty() {
+            ui.colored_label(AMBER, warning);
+        }
         let issue = self.issue();
         if let Some(e) = issue.as_ref().or(self.error.as_ref()) {
             ui.colored_label(RED, e);
@@ -381,14 +518,14 @@ impl App {
         ui.add_space(30.);
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(60., 60.), Sense::hover());
-            let ok = self.original.is_some();
+            let ok = self.saved.as_ref().is_some_and(|saved| !saved.partial);
             ui.painter()
                 .circle_filled(r.center(), 29., if ok { GREEN } else { RED });
             if ok {
                 let c = r.center();
                 ui.painter().add(Shape::line(
                     vec![c + vec2(-12., -1.), c + vec2(-3., 8.), c + vec2(13., -9.)],
-                    Stroke::new(4., C::WHITE),
+                    Stroke::new(4_f32, C::WHITE),
                 ));
             } else {
                 ui.painter().text(
@@ -401,10 +538,16 @@ impl App {
             }
             ui.heading(if ok {
                 "Recording saved"
+            } else if self.saved.is_some() {
+                "Partial recording saved"
             } else {
                 "Recording interrupted"
             });
-            if let Some(p) = self.original.clone() {
+            if let Some(saved) = &self.saved {
+                if let Some(note) = &saved.note {
+                    ui.colored_label(if saved.partial { RED } else { ORANGE }, note);
+                }
+                let p = saved.path.clone();
                 ui.label(muted(p.file_name().unwrap().to_string_lossy()));
                 ui.add_space(14.);
                 if button(ui, "Open original", INK).clicked() {
@@ -439,7 +582,7 @@ impl App {
                 self.open(&encode::folder())
             }
             if self.state == State::Done && ui.button("New recording").clicked() {
-                self.original = None;
+                self.saved = None;
                 self.error = None;
                 self.clips.clear();
                 self.state = State::Setup;
@@ -471,7 +614,23 @@ impl App {
                                     State::Starting => ("Starting recording…", String::new()),
                                     _ => ("Saving original…", String::new()),
                                 };
-                                ui.heading(title);
+                                let warning = self.warning();
+                                if warning.is_empty()
+                                    && matches!(state, State::Recording(_))
+                                    && self.camera.as_ref().is_none_or(|cam| {
+                                        matches!(cam.camera_status(), Status::Connected(_))
+                                    })
+                                {
+                                    ui.heading(RichText::new(title).color(GREEN));
+                                } else {
+                                    ui.heading(title);
+                                    if !warning.is_empty() {
+                                        ui.colored_label(AMBER, warning);
+                                    }
+                                }
+                                if let Some(feed) = &self.camera {
+                                    camera_status(ui, feed, &mut self.camera_details, false);
+                                }
                                 ui.label(RichText::new(sub).size(48.).color(RED));
                                 if let Some(s) = &self.source {
                                     ui.label(muted(&s.name));
@@ -500,4 +659,72 @@ impl App {
                     });
             });
     }
+}
+
+#[test]
+fn webcam_controls_follow_the_camera_state() {
+    let ctx = Context::default();
+    style(&ctx);
+    let feed = Feed::default();
+    let mut details = false;
+    let mut labels = || {
+        let output = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(440.);
+                camera_status(ui, &feed, &mut details, true);
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(labels(), "Starting webcam…");
+    feed.camera_offline(camera::Failure::driver(
+        "Opening",
+        nokhwa::NokhwaError::OpenStreamError("0x80070005".into()),
+    ));
+    let denied = labels();
+    for label in [
+        "Camera access denied",
+        "Open camera settings",
+        "Retry",
+        "View details",
+    ] {
+        assert!(denied.contains(label), "{denied}");
+    }
+    feed.camera_offline(camera::Failure::disconnected());
+    let disconnected = labels();
+    assert!(disconnected.contains("Webcam disconnected"));
+    assert!(!disconnected.contains("Open camera settings"));
+    feed.camera_frame((1, 1), vec![255; 4]);
+    assert_eq!(labels(), "Webcam connected");
+}
+
+#[test]
+fn webcam_preview_keeps_the_screen_prompt_and_aspect_ratio() {
+    let ctx = Context::default();
+    let id = TextureId::User(1);
+    let area = Rect::from_min_size(pos2(10., 20.), vec2(440., 230.));
+    let output = ctx.run(Default::default(), |ctx| {
+        preview_without_screen(&ctx.debug_painter(), area, false, Some((id, (640, 480))));
+    });
+    let image = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .expect("camera preview");
+    assert!((image.aspect_ratio() - 4. / 3.).abs() < 0.001);
+    assert!(image.bottom() <= area.bottom() - 30.);
+    assert!(output.shapes.iter().any(|s| matches!(
+        &s.shape, Shape::Text(t) if t.galley.text() == "Choose a screen or window above"
+    )));
 }

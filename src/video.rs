@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod camera;
+
 pub type Size = (u32, u32);
 pub struct Picture {
     pub size: Size,
@@ -24,6 +26,8 @@ pub struct Feed {
     error: Arc<Mutex<Option<String>>>,
     stopped: Arc<AtomicBool>,
     pub live: Arc<AtomicBool>,
+    camera: Arc<Mutex<camera::Monitor>>,
+    retry: Arc<AtomicBool>,
 }
 impl Feed {
     pub fn push(&self, size: Size, data: Vec<u8>) {
@@ -32,6 +36,9 @@ impl Feed {
         }
     }
     pub fn latest(&self) -> Option<Arc<Picture>> {
+        if self.camera.lock().unwrap().stale(Instant::now()) {
+            return None;
+        }
         self.frame.lock().unwrap().clone()
     }
     pub fn fail(&self, why: impl ToString) {
@@ -69,44 +76,6 @@ impl Feed {
         });
         feed
     }
-}
-
-pub fn webcam() -> Feed {
-    use nokhwa::{pixel_format::RgbAFormat, utils::*, Camera};
-    Feed::run(|out| {
-        #[cfg(target_os = "macos")]
-        {
-            let (tx, rx) = std::sync::mpsc::channel();
-            nokhwa::nokhwa_initialize(move |granted| {
-                let _ = tx.send(granted);
-            });
-            if !rx.recv_timeout(Duration::from_secs(90))? {
-                bail!("Grant camera access in System Settings")
-            }
-            if out.stopped() {
-                return Ok(());
-            }
-        }
-        let want = CameraFormat::new(Resolution::new(640, 480), FrameFormat::MJPEG, 30);
-        let request = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(want));
-        let mut cam = Camera::new(CameraIndex::Index(0), request).or_else(|_| {
-            Camera::new(
-                CameraIndex::Index(0),
-                RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None),
-            )
-        })?;
-        cam.open_stream()?;
-        let mut last = Instant::now() - Duration::from_secs(1);
-        while !out.stopped() {
-            let frame = cam.frame()?;
-            if last.elapsed() >= out.interval() {
-                last = Instant::now();
-                let img = frame.decode_image::<RgbAFormat>()?;
-                out.push(img.dimensions(), img.into_raw());
-            }
-        }
-        Ok(())
-    })
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

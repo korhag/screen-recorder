@@ -6,6 +6,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 
 root = Path(__file__).resolve().parents[1]
@@ -23,7 +24,7 @@ if not encoder.exists():
     shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), encoder)
 encoder.chmod(0o755)
 subprocess.run(["cargo", "build", "--release", "--locked"], check=True)
-subprocess.run(["cargo", "test", "--release", "--locked", "--", "--include-ignored", "--skip", "long_share"], check=True)
+subprocess.run(["cargo", "test", "--release", "--locked", "--", "--include-ignored", "--skip", "long_share", "--skip", "continuous_hour"], check=True)
 
 version = platform.system() + "-" + platform.machine().lower()
 base = dist / ("Screen Recorder.app" if mac else "Screen Recorder")
@@ -34,14 +35,14 @@ for path in (bin_dir, docs_dir):
 app = bin_dir / ("Screen Recorder" + ext)
 shutil.copy2(release / ("screen-recorder" + ext), app)
 shutil.copy2(encoder, bin_dir / encoder.name)
-for doc in ["README.md","COPYING-FFmpeg.txt","NOTICE.txt"]:
+for doc in ["README.md","CHANGELOG.md","COPYING-FFmpeg.txt","NOTICE.txt"]:
     shutil.copy2(root / doc, docs_dir / doc)
 archive = dist / f"Screen-Recorder-{version}.zip"
 if mac:
     with (base / "Contents" / "Info.plist").open("wb") as plist:
         plistlib.dump(dict(CFBundleName="Screen Recorder", CFBundleExecutable=app.name,
             CFBundleIdentifier="local.screenrecorder.desktop", CFBundleVersion="1",
-            CFBundleShortVersionString="0.1.0", CFBundlePackageType="APPL",
+            CFBundleShortVersionString=tomllib.loads((root / "Cargo.toml").read_text())["package"]["version"], CFBundlePackageType="APPL",
             LSMinimumSystemVersion="14.2", NSHighResolutionCapable=True,
             NSCameraUsageDescription="Overlay your webcam when you turn it on.",
             NSMicrophoneUsageDescription="Record narration when you enable the microphone.",

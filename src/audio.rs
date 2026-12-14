@@ -6,8 +6,9 @@ use cpal::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub const RATE: usize = 48000;
@@ -34,6 +35,10 @@ struct Buffer {
     fraction: f64,
     peak: f32,
     error: Option<String>,
+    interrupted: bool,
+    xruns: u64,
+    resync: bool,
+    last: Option<Instant>,
 }
 #[derive(Clone)]
 pub struct Track {
@@ -42,8 +47,36 @@ pub struct Track {
 }
 pub struct Input {
     pub track: Track,
-    _stream: cpal::Stream,
+    _keep_alive: mpsc::Sender<()>,
 }
+
+// Output follows the system default. Microphone selection stays with a single
+// concrete endpoint until the user disables it or clears the preview.
+enum Route {
+    Computer,
+    Microphone(Option<cpal::DeviceId>),
+}
+
+impl Route {
+    fn device<D>(
+        &mut self,
+        output: impl FnOnce() -> Option<D>,
+        default_mic: impl FnOnce() -> Result<cpal::DeviceId>,
+        by_id: impl FnOnce(&cpal::DeviceId) -> Option<D>,
+    ) -> Result<D> {
+        match self {
+            Self::Computer => output().context("No audio output"),
+            Self::Microphone(selected) => {
+                let id = match selected {
+                    Some(id) => id,
+                    None => selected.insert(default_mic()?),
+                };
+                by_id(id).context("Waiting for the original microphone")
+            }
+        }
+    }
+}
+
 impl Track {
     fn time(&self, now: Instant) -> i64 {
         (now.duration_since(self.epoch).as_secs_f64() * RATE as f64).round() as i64
@@ -52,21 +85,31 @@ impl Track {
     where
         f32: FromSample<T>,
     {
-        let now = self.time(Instant::now());
+        self.receive_at(data, ch, rate, Instant::now());
+    }
+    pub(crate) fn receive_at<T: Sample>(&self, data: &[T], ch: usize, rate: u32, instant: Instant)
+    where
+        f32: FromSample<T>,
+    {
+        let now = self.time(instant);
         let mut b = self.buf.lock().unwrap();
         let step = rate as f64 / RATE as f64;
         let frames = data.len() / ch;
         let stamp = now - (frames as f64 / step).round() as i64;
         let end = b.start + b.samples.len() as i64;
         // Use the sample clock for adjacent buffers. Re-anchor after silence or clock drift.
-        if b.samples.is_empty() || (stamp - end).abs() > RATE as i64 / 40 {
+        b.last = Some(instant);
+        if std::mem::take(&mut b.resync)
+            || b.samples.is_empty()
+            || (stamp - end).abs() > RATE as i64 / 40
+        {
             if stamp > end && stamp - end < RATE as i64 * 2 {
                 b.samples
                     .extend(std::iter::repeat_n([0.; 2], (stamp - end) as usize));
             } else if stamp < end && end - stamp < b.samples.len() as i64 {
                 let len = (stamp - b.start) as usize;
                 b.samples.truncate(len);
-            } else {
+            } else if stamp != end {
                 b.samples.clear();
                 b.start = stamp;
             }
@@ -89,6 +132,38 @@ impl Track {
         b.samples.drain(..excess);
         b.start += excess as i64;
     }
+    fn reconnecting(&self, message: String) {
+        let mut b = self.buf.lock().unwrap();
+        b.error = Some(message);
+        b.interrupted = true;
+        b.resync = true;
+        b.peak = 0.;
+    }
+    fn prepare_stream(&self) {
+        let mut b = self.buf.lock().unwrap();
+        b.error = None;
+        b.fraction = 0.;
+        b.last = None;
+    }
+    pub(crate) fn stream_error(&self, e: cpal::Error) {
+        let mut b = self.buf.lock().unwrap();
+        if e.kind() == cpal::ErrorKind::Xrun {
+            b.xruns += 1;
+            b.resync = true;
+        } else {
+            b.error = Some(e.to_string());
+            b.interrupted = true;
+        }
+    }
+    pub fn interrupted(&self) -> (bool, u64) {
+        let b = self.buf.lock().unwrap();
+        (b.interrupted, b.xruns)
+    }
+    pub fn reset_stats(&self) {
+        let mut b = self.buf.lock().unwrap();
+        b.interrupted = b.error.is_some();
+        b.xruns = 0;
+    }
     pub fn meter(&self) -> f32 {
         let mut buf = self.buf.lock().unwrap();
         let v = buf.peak;
@@ -109,31 +184,75 @@ impl Track {
         }
     }
 }
-pub fn listen(system: bool) -> Result<Input> {
-    #[cfg(target_os = "linux")]
-    let host = cpal::host_from_id(cpal::HostId::PipeWire)?;
-    #[cfg(not(target_os = "linux"))]
-    let host = cpal::default_host();
-    let (device, cfg) = if system {
-        let d = host
-            .default_output_device()
-            .context("No audio output device")?;
-        let cfg = d.default_output_config()?;
-        (d, cfg)
-    } else {
-        let d = host.default_input_device().context("No microphone found")?;
-        let cfg = d.default_input_config()?;
-        (d, cfg)
-    };
+pub fn listen(system: bool) -> Input {
     let track = Track {
         buf: Default::default(),
         epoch: Instant::now(),
     };
+    let (keep, cancel) = mpsc::channel();
+    let worker = track.clone();
+    thread::spawn(move || {
+        let mut route = if system {
+            Route::Computer
+        } else {
+            Route::Microphone(None)
+        };
+        let mut previous_error = String::new();
+        while cancel.try_recv() != Err(mpsc::TryRecvError::Disconnected) {
+            match monitor(&mut route, &worker, &cancel) {
+                Ok(()) => break,
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    if previous_error != message {
+                        crate::diagnostic(&format!(
+                            "{}: {message}",
+                            if system { "Computer" } else { "Microphone" }
+                        ));
+                        previous_error = message.clone();
+                    }
+                    worker.reconnecting(message);
+                }
+            }
+            if cancel
+                .recv_timeout(Duration::from_secs(1))
+                .is_err_and(|e| e == mpsc::RecvTimeoutError::Disconnected)
+            {
+                break;
+            }
+        }
+    });
+    Input {
+        track,
+        _keep_alive: keep,
+    }
+}
+
+fn monitor(route: &mut Route, track: &Track, cancel: &mpsc::Receiver<()>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let host = cpal::host_from_id(cpal::HostId::PipeWire)?;
+    #[cfg(not(target_os = "linux"))]
+    let host = cpal::default_host();
+    let device = route.device(
+        || host.default_output_device(),
+        || Ok(host.default_input_device().context("No microphone")?.id()?),
+        |id| host.device_by_id(id),
+    )?;
+    let system = matches!(route, Route::Computer);
+    let id = device.id()?;
+    let cfg = if system {
+        device.default_output_config()?
+    } else {
+        device.default_input_config()?
+    };
     let tx = track.clone();
     let errors = track.clone();
-    let onerror = move |e: cpal::Error| errors.buf.lock().unwrap().error = Some(e.to_string());
+    let onerror = move |e: cpal::Error| errors.stream_error(e);
+    track.prepare_stream();
     let channels = cfg.channels() as usize;
     let rate = cfg.sample_rate();
+    if channels == 0 || rate == 0 {
+        bail!("Audio device reported an invalid format");
+    }
     macro_rules! connect {
         ($t:ty) => {
             device.build_input_stream(
@@ -152,11 +271,36 @@ pub fn listen(system: bool) -> Result<Input> {
         SampleFormat::F64 => connect!(f64),
         other => bail!("Unsupported audio format {other:?}"),
     };
+    if cancel.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+        return Ok(());
+    }
     stream.play()?;
-    Ok(Input {
-        track,
-        _stream: stream,
-    })
+    let started = Instant::now();
+    loop {
+        if cancel.recv_timeout(Duration::from_millis(500))
+            == Err(mpsc::RecvTimeoutError::Disconnected)
+        {
+            return Ok(());
+        }
+        if let Some(e) = track.error() {
+            bail!("{e}");
+        }
+        if system {
+            // Loopback can legitimately be silent. Check the endpoint instead of peak level.
+            if host
+                .default_output_device()
+                .and_then(|out| out.id().ok())
+                .as_ref()
+                != Some(&id)
+            {
+                bail!("Audio output changed")
+            }
+        } else if track.buf.lock().unwrap().last.unwrap_or(started).elapsed()
+            > Duration::from_secs(3)
+        {
+            bail!("Microphone stopped delivering samples")
+        }
+    }
 }
 #[derive(Default)]
 pub struct Mixer {
@@ -202,6 +346,87 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn headphones_reconnect_and_microphone_stays_pinned() {
+        let mut computer = Route::Computer;
+        for endpoint in [
+            Some("headphones"),
+            None,
+            Some("speakers"),
+            Some("headphones"),
+        ] {
+            let output = computer.device(|| endpoint, || unreachable!(), |_| unreachable!());
+            assert_eq!(output.ok(), endpoint);
+        }
+        let mut microphone = Route::Microphone(None);
+        let usb = cpal::DeviceId::new(cpal::default_host().id(), "usb");
+        let first = microphone.device(|| None, || Ok(usb.clone()), |id| Some(id.clone()));
+        assert_eq!(first.unwrap(), usb);
+        let absent = microphone.device(|| None, || panic!("must not switch mics"), |_| None::<()>);
+        assert!(absent.is_err());
+        let restored = microphone.device(
+            || None,
+            || panic!("must not switch mics"),
+            |id| Some(id.clone()),
+        );
+        assert_eq!(restored.unwrap(), usb);
+    }
+    #[test]
+    fn two_sources_reconnect_on_the_same_timeline() {
+        let epoch = Instant::now();
+        let new_track = || Track {
+            epoch,
+            buf: Default::default(),
+        };
+        let (computer, microphone) = (new_track(), new_track());
+        let mut mixer = Mixer {
+            tracks: vec![(computer.clone(), 1.), (microphone.clone(), 1.)],
+            ..Default::default()
+        };
+        let at = |ms| epoch + Duration::from_millis(ms);
+        computer.receive_at(&[0.25f32; 480], 1, 48000, at(10));
+        microphone.receive_at(&[0.5f32; 480], 1, 48000, at(10));
+        computer.reconnecting("output changed".into());
+        microphone.receive_at(&[0.5f32; 480], 1, 48000, at(20));
+        microphone.reconnecting("mic unplugged".into());
+        computer.prepare_stream();
+        computer.receive_at(&[0.25f32; 441], 1, 44100, at(40));
+        microphone.prepare_stream();
+        microphone.receive_at(&[0.5f32; 480], 1, 48000, at(50));
+        let samples = mixer.pcm(epoch, 0, 2400);
+        for (i, expected) in [24575, 16383, 0, 8191, 16383].into_iter().enumerate() {
+            let offset = (480 * i + 240) * 4;
+            assert_eq!(
+                i16::from_le_bytes([samples[offset], samples[offset + 1]]),
+                expected
+            );
+        }
+        assert!(computer.error().is_none() && microphone.error().is_none());
+        assert!(computer.interrupted().0 && microphone.interrupted().0);
+    }
+
+    #[test]
+    fn repeated_xruns_are_recoverable() {
+        let track = Track {
+            buf: Default::default(),
+            epoch: Instant::now() - Duration::from_millis(100),
+        };
+        for _ in 0..5 {
+            track.stream_error(cpal::ErrorKind::Xrun.into());
+        }
+        assert!(track.error().is_none());
+        assert_eq!(track.interrupted(), (false, 5));
+        track.receive(&[0.5f32; 480], 1, 48000);
+        let mut out = vec![[0.; 2]; RATE / 5];
+        track.mix(track.epoch, 0, &mut out, 1.);
+        assert_eq!(out[0], [0., 0.]);
+        assert_eq!(out.iter().filter(|x| x[0] > 0.).count(), 480);
+        track.stream_error(cpal::ErrorKind::DeviceNotAvailable.into());
+        track.stream_error(cpal::ErrorKind::Xrun.into());
+        assert!(track.error().is_some());
+        assert_eq!(track.interrupted(), (true, 6));
+    }
+
     #[test]
     fn gains_and_peaks() {
         for (pct, want) in [(0, 0.), (100, 1.), (500, 5.)] {

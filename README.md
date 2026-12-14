@@ -1,5 +1,51 @@
 # Screen Recorder
 
+## Install from a local project folder
+
+Keep this folder in a permanent location. Only use a trusted checkout. Opening the
+shortcut builds and runs local code, including uncommitted edits.
+
+- **Windows x64** — Double-click **Install.cmd**. Setup checks for Python 3.10+
+  with Tk and pip, Rust and Visual Studio C++ Build Tools with a Windows SDK.
+  It uses winget for missing tools. Accept any required system installer prompts.
+  The app is installed under `%LOCALAPPDATA%\ScreenRecorder`.
+- **Linux x64** — Run **Install.sh** as your desktop user. If prompted, choose
+  **Run in Terminal**. If the file opens as text, run `bash Install.sh` from
+  the project folder. Debian and Ubuntu use sudo for missing system packages.
+  Other distributions need the development libraries listed in Install.sh,
+  Python 3.10+ with Tk and pip, curl, and the desktop capture services below.
+  Setup installs Rust via rustup if Cargo is missing. The app lives under
+  `~/.local/share/screen-recorder`. Some desktops require **Allow Launching**
+  on the desktop shortcut or only show the application menu entry.
+
+The first build needs internet access and can take several minutes. Setup opens
+the app and creates **Screen Recorder** shortcuts on the desktop and in the
+Start or applications menu. Close the recorder before rerunning setup to repair
+the installation or connect it to a moved project.
+
+On Windows, pin **Screen Recorder** from the Start menu or the running installed
+app. If you pinned an older build with a generic icon, unpin it once, run
+**Install.cmd** to refresh the shortcuts, then pin **Screen Recorder** again.
+The new pin uses the same updater across builds.
+
+### Updates
+
+Use the same shortcut each time. The launcher compares file contents on startup,
+builds changed code locally, and keeps the previous build for recovery. It never
+pulls from GitHub. If the project is unavailable or a build fails, you can keep
+using the installed copy. Open the version link beside **Recordings** for details.
+Build output is in `update.log` inside the installation folder.
+
+While open, the launcher checks every 30 seconds. Click the version link or
+**Update**, then **Check for updates** or **Update & Restart**. Restart waits
+until the recorder is idle, including completion of any share export. Preferences
+are saved. Reselect the capture source and camera after restarting.
+
+To remove the installed app and shortcuts, close the recorder and run
+**Uninstall.cmd** or **Uninstall.sh** from the project folder. Recordings,
+preferences, project files, Cargo build cache and system tools are kept.
+Portable ZIP builds remain independent of this launcher.
+
 ## Record in two steps
 
 1. Select **Entire screen** for one monitor or **App window** for one window. Check the preview. On Windows you can also focus an app and press **Ctrl + Shift + F9**. Switching apps keeps the original window selected.
@@ -9,7 +55,31 @@ On macOS use Command in place of Ctrl. Linux uses the desktop selection dialog. 
 
 **Computer** records the default audio output, including sound from other apps. **Microphone** records your default microphone. Uncheck either to mute. Each slider runs from 0% to 500%. Click a percentage to type a value. A peak limiter protects the combined mix. Set levels before recording. Use headphones to avoid recording speaker sound twice.
 
-Enable **Webcam** to use the first camera. Drag its picture in the preview and use the purple corner to resize it. The position and size are remembered. Enable the camera explicitly for each recording. **Clear** releases the preview devices.
+Enable **Webcam** to preview the first camera, even before choosing a screen or window. **Starting webcam…** is normal during the first five seconds. The camera name appears when frames arrive. Choose a screen or window to record, then drag the camera picture and use the purple corner to resize it. The position and size are remembered. Enable the camera explicitly for each recording. **Clear** releases the preview devices.
+
+If the camera fails, select **View details** for troubleshooting steps and the driver's message. **Retry** requests another attempt as soon as the driver responds. If access is denied, **Open camera settings** opens privacy controls on Windows, macOS or GNOME. On other Linux desktops, check the desktop's privacy settings and access to video devices.
+
+## If a device disconnects
+
+Screen capture continues while enabled devices reconnect. Computer audio follows
+the default playback device. The microphone retries the original input. To choose
+a different microphone before recording, change the system default, then toggle
+**Microphone** off and on. Missing samples become silence. Disabled sources stay off.
+
+An unavailable webcam disappears from the recording. The recorder retries the
+same camera and restores its position and size when frames return. During capture,
+check the recorder window or tray tooltip for warnings. The result screen lists
+interruptions. Technical details are stored in `recorder.log` beside `settings.json`.
+
+If video encoding stalls or fails, the recorder retries once with software encoding.
+A gap may appear as a frozen picture. Joining footage across an encoder switch
+requires re-encoding and can take longer. If the second encoder also fails, the
+recorder tries to save the playable portion. Closing or minimizing the captured
+window on Windows still ends recording.
+
+If damaged audio prevents the final MP4 from being created, the recorder retries
+with video alone. Check the results screen for the location of the original audio
+and video segments. **Partial recording saved** means capture ended early.
 
 ## Files
 
@@ -17,13 +87,19 @@ The **Recordings** button opens the Screen Recorder folder in Videos (Movies on 
 
 **Create WhatsApp copy** exports a local H.264 MP4 up to 720p, with AAC audio when enabled. If the compressed copy reaches 60,000,000 bytes, the recorder splits it into numbered clips below that limit. Clips are decoded and their combined video frame count checked before the app marks them ready. WhatsApp may compress video further. Nothing is uploaded or sent automatically.
 
-Leave space for the recording, its final MP4 and the share copies. If recording is interrupted, look inside the timestamped .recording folder for video.mp4 and sound.aac. Completed video fragments may be playable. After freeing space, recover to a new name with the bundled FFmpeg, for example from that working folder
+Leave space for the video segments, final MP4 and share copies. If recording
+is interrupted, keep the timestamped `.recording` folder. The numbered
+`video-*.mp4` files hold the original video and `retry-*.mp4` files hold any
+software fallback. Completed segments can be played individually. The last
+fragment may be incomplete. `sound.aac` spans the recording when audio is enabled.
+
+If finalization created `video.ffconcat` and there was no encoder switch, run this
+from the recovery folder to save a new copy with FFmpeg. For silent recordings,
+omit the second input and audio filter. Keep the source files until you verify playback.
 
 ```sh
-ffmpeg -n -i video.mp4 -i sound.aac -c copy -bsf:a aac_adtstoasc recovered.mp4
+ffmpeg -n -f concat -i video.ffconcat -i sound.aac -c copy -bsf:a aac_adtstoasc recovered.mp4
 ```
-
-For silent recordings use `ffmpeg -n -i video.mp4 -c copy recovered.mp4`. Incomplete fragments may be lost. Never overwrite the original.
 
 ## Desktop builds
 
@@ -40,6 +116,12 @@ python -m pip install imageio-ffmpeg==0.6.0
 python scripts/package.py
 ```
 
-The packaging script stages FFmpeg, builds the application, runs tests and creates a local archive under dist. For development use `cargo run --release` with FFmpeg beside the binary or on PATH. Use `cargo test --release` for unit tests and `cargo test --release -- --include-ignored` for the full media suite. The full suite includes a generated 510-second recording. Test files stay in target/test-recordings.
+The packaging script stages FFmpeg, builds the application, runs tests and creates a local archive under dist. For development use `cargo run --release` with FFmpeg beside the binary or on PATH. Use `cargo test --release` for unit tests and `cargo test --release -- --include-ignored` for the full media suite. The full suite includes a 510-second share export and a synthetic one-hour recording at accelerated speed. Test files stay in target/test-recordings.
+
+For a real-time hour test, set the environment variable `RECORDER_REALTIME_HOUR=1`
+and run `cargo test --release --locked continuous_hour -- --ignored --nocapture`.
+The test generates changing video and audio pulses, prints progress every five
+minutes, and decodes the resulting MP4 to check all 108,000 frames. It does not
+access the desktop, webcam, or microphone.
 
 For manual capture checks run `cargo run --release --example test_card` and capture the resulting window. Check that the timer moves, the complete green outline remains visible after resizing and all edges stay visible when another window covers the card. Test each cursor setting and audio source, device disconnection, a long recording, and denied permissions on each desktop before distributing builds.

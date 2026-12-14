@@ -16,6 +16,7 @@ struct Source {
 }
 mod controls;
 mod ui;
+mod updates;
 use audio::{Input, Level, Mixer};
 use eframe::egui::{self, ViewportCommand as VC};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,26 @@ fn config() -> PathBuf {
         .config_dir()
         .join("settings.json")
 }
+fn diagnostic(detail: &str) {
+    use std::io::Write;
+    #[cfg(not(test))]
+    let path = config().with_file_name("recorder.log");
+    #[cfg(test)]
+    let path = PathBuf::from("target/test-recordings/recorder.log");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let rotate = fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(rotate)
+        .append(!rotate)
+        .open(path)
+    {
+        let _ = writeln!(f, "{} {detail}", chrono::Local::now().to_rfc3339());
+    }
+}
 impl Preferences {
     fn save(self) {
         let path = config();
@@ -102,6 +123,7 @@ enum State {
     Done,
 }
 struct App {
+    updates: Option<updates::Updates>,
     prefs: Preferences,
     state: State,
     controls: controls::Controls,
@@ -111,9 +133,10 @@ struct App {
     source: Option<Source>,
     display: Option<Feed>,
     camera: Option<Feed>,
+    camera_details: bool,
     inputs: [Option<Input>; 2],
-    input_errors: [Option<String>; 2],
-    original: Option<PathBuf>,
+    status: Arc<std::sync::Mutex<String>>,
+    saved: Option<encode::Saved>,
     clips: Vec<PathBuf>,
     error: Option<String>,
     textures: [ui::Texture; 2],
@@ -135,6 +158,7 @@ impl App {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         Self {
+            updates: updates::Updates::installed(),
             prefs,
             state: State::Setup,
             controls: controls::Controls::new(tx.clone()),
@@ -144,9 +168,10 @@ impl App {
             source: None,
             display: None,
             camera: None,
+            camera_details: false,
             inputs: [None, None],
-            input_errors: [None, None],
-            original: None,
+            status: Default::default(),
+            saved: None,
             clips: vec![],
             error: None,
             textures: Default::default(),
@@ -174,23 +199,8 @@ impl App {
         }
     }
     fn audio(&mut self, i: usize) {
-        self.input_errors[i] = None;
-        self.inputs[i] = None;
-        if self.prefs.levels[i].enabled && self.source.is_some() {
-            match audio::listen(i == 0) {
-                Ok(a) => self.inputs[i] = Some(a),
-                Err(e) => {
-                    self.input_errors[i] = Some(format!(
-                        "{} unavailable. Disable it or retry. {e}",
-                        if i == 0 {
-                            "Computer audio"
-                        } else {
-                            "Microphone"
-                        }
-                    ))
-                }
-            }
-        }
+        self.inputs[i] =
+            (self.prefs.levels[i].enabled && self.source.is_some()).then(|| audio::listen(i == 0));
     }
     fn release(&mut self) {
         if let Some(feed) = self.display.take() {
@@ -199,24 +209,30 @@ impl App {
         if let Some(cam) = self.camera.take() {
             cam.stop()
         }
+        self.camera_details = false;
         self.inputs = [None, None];
         self.source = None;
-        self.input_errors = [None, None];
+
         self.textures = Default::default();
         self.controls.status(None);
     }
     fn issue(&self) -> Option<String> {
-        self.display
-            .as_ref()
-            .and_then(Feed::error)
-            .or_else(|| {
-                self.camera
-                    .as_ref()
-                    .and_then(Feed::error)
-                    .map(|s| format!("Webcam unavailable. Turn it off or retry. {s}"))
-            })
-            .or_else(|| self.input_errors.iter().flatten().next().cloned())
-            .or_else(|| self.inputs.iter().flatten().find_map(|a| a.track.error()))
+        self.display.as_ref().and_then(Feed::error)
+    }
+    fn warning(&self) -> String {
+        let mut warnings = Vec::new();
+        for (input, name) in self.inputs.iter().zip(["computer audio", "microphone"]) {
+            if input.as_ref().is_some_and(|a| a.track.error().is_some()) {
+                warnings.push(format!("Reconnecting {name}…"));
+            }
+        }
+        if matches!(self.state, State::Recording(_)) {
+            let status = self.status.lock().unwrap().clone();
+            if !status.is_empty() {
+                warnings.push(status);
+            }
+        }
+        warnings.join(" ")
     }
     fn countdown(&mut self) {
         self.prefs.save();
@@ -248,7 +264,9 @@ impl App {
         if let Some(c) = &self.camera {
             c.live.store(true, Ordering::Relaxed)
         }
+        self.status = Default::default();
         let job = encode::Job {
+            status: self.status.clone(),
             display,
             camera: self.camera.clone(),
             overlay: self.prefs.overlay,
@@ -265,7 +283,10 @@ impl App {
             let result = job.record(|t| tx.send(Event::Started(t)), || tx.send(Event::Finishing));
             match result {
                 Ok(saved) => tx.send(Event::Saved(saved)),
-                Err(e) => tx.send(Event::Error(format!("Recording failed. {e:#}"))),
+                Err(e) => {
+                    diagnostic(&format!("Recording: {e:#}"));
+                    tx.send(Event::Error(format!("Recording stopped. {e}")))
+                }
             }
         });
     }
@@ -308,12 +329,12 @@ impl App {
                     self.state = State::Finishing;
                 }
                 Event::Saved(saved) => {
-                    self.original = Some(saved.path.clone());
-                    self.error = saved.note;
                     if self.prefs.share {
                         self.state = State::Sharing;
                         let tx = self.tx.clone();
-                        thread::spawn(move || match encode::share(&saved.path, saved.frames) {
+                        let path = saved.path.clone();
+                        let frames = saved.frames;
+                        thread::spawn(move || match encode::share(&path, frames) {
                             Ok(paths) => tx.send(Event::Shared(paths)),
                             Err(e) => tx.send(Event::Error(format!(
                                 "Original saved. Share export failed. {e:#}"
@@ -322,6 +343,7 @@ impl App {
                     } else {
                         self.state = State::Done
                     }
+                    self.saved = Some(saved);
                 }
                 Event::Shared(paths) => {
                     self.clips = paths;
@@ -338,7 +360,19 @@ impl App {
             let seconds = since.elapsed().as_secs();
             if self.seconds != seconds {
                 self.seconds = seconds;
-                let title = format!("Recording  {}   •   Screen Recorder", ui::duration(seconds));
+                let mut title =
+                    format!("Recording  {}   •   Screen Recorder", ui::duration(seconds));
+                let warning = self.warning();
+                if !warning.is_empty() {
+                    title.push_str("  ");
+                    title.push_str(&warning);
+                }
+                if let Some(video::camera::Status::Issue(error)) =
+                    self.camera.as_ref().map(Feed::camera_status)
+                {
+                    title.push_str("  ");
+                    title.push_str(error.cause.message());
+                }
                 ctx.send_viewport_cmd(VC::Title(title.clone()));
                 self.controls.status(Some(&title));
             }
@@ -360,6 +394,9 @@ impl eframe::App for App {
             }
         }
         self.draw(ctx);
+        if let Some(updates) = &mut self.updates {
+            updates.poll(ctx, self.state);
+        }
         let delay = match self.state {
             State::Setup if self.display.is_some() || self.camera.is_some() => 70,
             State::Countdown(_) => 60,
@@ -377,6 +414,22 @@ impl Drop for App {
     }
 }
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-install")) {
+        if !encode::binary().is_file() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    // Match the installed launcher shortcuts before Windows sees our first window.
+    // Portable copies must not be grouped with an unrelated installed workspace.
+    #[cfg(windows)]
+    if std::env::var_os("SCREEN_RECORDER_SESSION").is_some() {
+        unsafe {
+            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                windows_sys::core::w!("Korhag.ScreenRecorder.Desktop"),
+            );
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(controls::icon())
