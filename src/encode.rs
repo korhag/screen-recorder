@@ -536,7 +536,7 @@ impl Job {
             .context(
                 "No video encoder could start. Check the bundled FFmpeg and available disk space.",
             )?;
-        let mut sound = if self.mixer.tracks.is_empty() {
+        let mut sound = if self.mixer.tracks().len() == 0 {
             None
         } else {
             match audio_pipe(&audio) {
@@ -549,7 +549,7 @@ impl Job {
                 }
             }
         };
-        for (track, _) in &self.mixer.tracks {
+        for track in self.mixer.tracks() {
             track.reset_stats();
         }
         let mut webcam_gap = false;
@@ -666,6 +666,7 @@ impl Job {
         finishing();
         if let Some(s) = &mut sound {
             if let Err(e) = send_audio(s, &mut self.mixer, start, &mut audio_frames, frames)
+                .and_then(|_| s.send(&self.mixer.finish()))
                 .and_then(|_| s.close())
             {
                 crate::diagnostic(&format!("Audio close: {e:#}"));
@@ -684,7 +685,7 @@ impl Job {
         }
         let mut glitches = 0;
         let mut interrupted = false;
-        for (track, _) in &self.mixer.tracks {
+        for track in self.mixer.tracks() {
             let (lost, n) = track.interrupted();
             interrupted |= lost;
             glitches += n;
@@ -927,6 +928,75 @@ mod tests {
 
     #[test]
     #[ignore = "requires FFmpeg"]
+    fn echo_filtered_recording_and_share_keep_the_final_syllable() -> Result<()> {
+        use crate::audio::Track;
+        let mut job = synthetic_job();
+        let (computer, mic) = (Track::new(), Track::new());
+        // Set the computer slider to zero so we can measure only the cleaned
+        // mic in the files. The reference must still drive cancellation.
+        job.mixer = Mixer::new(Some((computer.clone(), 0.)), Some((mic.clone(), 1.)));
+        let mut previous = [0f32; RATE / FPS];
+        let mut seed = 42u32;
+        let saved = job.record_paced(
+            |_| {},
+            || {},
+            |n, deadline, _| {
+                if n == 151 {
+                    return false;
+                }
+                let end = deadline + Duration::from_secs_f64(1. / FPS as f64);
+                let mut capture = previous.map(|v| v * 0.4);
+                if n == 150 {
+                    // This pulse falls entirely in the filter's buffered tail.
+                    for (i, sample) in capture.iter_mut().rev().take(400).enumerate() {
+                        *sample += (i as f32 * 0.09).sin() * 0.5;
+                    }
+                }
+                for v in &mut previous {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = (seed as i32 as f32 / i32::MAX as f32) * 0.3;
+                }
+                computer.receive_at(&previous, 1, RATE as u32, end);
+                mic.receive_at(&capture, 1, RATE as u32, end);
+                true
+            },
+        )?;
+        assert_eq!(saved.frames, 151);
+        assert!(saved.note.is_none());
+        let clips = share(&saved.path, saved.frames)?;
+        assert_eq!(clips.len(), 1);
+        for video in [&saved.path, &clips[0]] {
+            let decoded = command()
+                .arg("-i")
+                .arg(video)
+                .args(["-vn", "-ar", "48000", "-ac", "1", "-f", "s16le", "-"])
+                .output()?;
+            assert!(decoded.status.success());
+            let samples: Vec<_> = decoded
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| i16::from_le_bytes(*p) as f32 / 32768.)
+                .collect();
+            let power = samples[3 * RATE..4 * RATE]
+                .iter()
+                .map(|s| s * s)
+                .sum::<f32>()
+                / RATE as f32;
+            assert!(power.sqrt() < 0.022, "Echo leaked through in {video:?}");
+            let pulse = samples
+                .iter()
+                .rposition(|s| s.abs() > 0.15)
+                .context("Missing tail")?;
+            // Allow for priming by the original and share AAC encoders.
+            assert!(pulse.abs_diff(151 * RATE / FPS) <= 2048);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
     fn short_audio_cannot_truncate_recovered_video() -> Result<()> {
         let job = synthetic_job();
         let (_, tmp) = reserve(&job.dir)?;
@@ -974,7 +1044,7 @@ mod tests {
         let realtime = std::env::var_os("RECORDER_REALTIME_HOUR").is_some();
         let job = synthetic_job();
         let feed = job.display.clone();
-        let track = job.mixer.tracks[0].0.clone();
+        let track = job.mixer.tracks().next().unwrap().clone();
         let start = Instant::now();
         let saved = job.record_paced(
             |_| {},
@@ -1017,7 +1087,7 @@ mod tests {
         let cam = Feed::default();
         cam.push((32, 32), [255, 0, 0, 255].repeat(32 * 32));
         job.camera = Some(cam.clone());
-        let track = job.mixer.tracks[0].0.clone();
+        let track = job.mixer.tracks().next().unwrap().clone();
         let mut killed = false;
         let saved = job.record_paced(
             |_| {},
@@ -1091,7 +1161,7 @@ mod tests {
         job.size = (320, 240);
         job.encoder = choose_encoder(job.size);
         println!("Fallback from {}", job.encoder);
-        let track = job.mixer.tracks[0].0.clone();
+        let track = job.mixer.tracks().next().unwrap().clone();
         let feed = job.display.clone();
         let mut killed = false;
         let saved = job.record_paced(

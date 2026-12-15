@@ -253,12 +253,12 @@ impl App {
         }
         self.state = State::Starting;
         self.stop = Default::default();
-        let mut mixer = Mixer::default();
-        for (input, l) in self.inputs.iter().zip(self.prefs.levels) {
-            if let Some(a) = input {
-                mixer.tracks.push((a.track.clone(), l.gain()))
-            }
-        }
+        let source = |i: usize| {
+            self.inputs[i]
+                .as_ref()
+                .map(|input| (input.track.clone(), self.prefs.levels[i].gain()))
+        };
+        let mixer = Mixer::new(source(0), source(1));
         let display = self.display.as_ref().unwrap().clone();
         display.live.store(true, Ordering::Relaxed);
         if let Some(c) = &self.camera {

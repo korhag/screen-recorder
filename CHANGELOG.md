@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — 2026-12-15
+
+### Added
+
+- Automatic echo cancellation reduces repeated computer sound in recordings when speakers play into the microphone. Enable **Computer** and **Microphone** together to use it.
+
 ## 0.1.2 — 2026-12-14
 
 ### Fixed

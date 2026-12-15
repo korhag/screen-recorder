@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod echo;
+
 pub const RATE: usize = 48000;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Level {
@@ -38,6 +40,7 @@ struct Buffer {
     interrupted: bool,
     xruns: u64,
     resync: bool,
+    generation: u64,
     last: Option<Instant>,
 }
 #[derive(Clone)]
@@ -78,6 +81,13 @@ impl Route {
 }
 
 impl Track {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Default::default(),
+            epoch: Instant::now(),
+        }
+    }
+
     fn time(&self, now: Instant) -> i64 {
         (now.duration_since(self.epoch).as_secs_f64() * RATE as f64).round() as i64
     }
@@ -103,6 +113,7 @@ impl Track {
             || b.samples.is_empty()
             || (stamp - end).abs() > RATE as i64 / 40
         {
+            b.generation += 1;
             if stamp > end && stamp - end < RATE as i64 * 2 {
                 b.samples
                     .extend(std::iter::repeat_n([0.; 2], (stamp - end) as usize));
@@ -173,7 +184,7 @@ impl Track {
     pub fn error(&self) -> Option<String> {
         self.buf.lock().unwrap().error.clone()
     }
-    fn mix(&self, since: Instant, offset: usize, out: &mut [Stereo], gain: f32) {
+    fn mix(&self, since: Instant, offset: usize, out: &mut [Stereo], gain: f32) -> u64 {
         let b = self.buf.lock().unwrap();
         let index = self.time(since) + offset as i64 - b.start;
         for (i, p) in out.iter_mut().enumerate() {
@@ -182,13 +193,11 @@ impl Track {
                 p[1] += s[1] * gain;
             }
         }
+        b.generation
     }
 }
 pub fn listen(system: bool) -> Input {
-    let track = Track {
-        buf: Default::default(),
-        epoch: Instant::now(),
-    };
+    let track = Track::new();
     let (keep, cancel) = mpsc::channel();
     let worker = track.clone();
     thread::spawn(move || {
@@ -304,30 +313,58 @@ fn monitor(route: &mut Route, track: &Track, cancel: &mpsc::Receiver<()>) -> Res
 }
 #[derive(Default)]
 pub struct Mixer {
-    pub tracks: Vec<(Track, f32)>,
+    tracks: Vec<(Track, f32)>,
+    echo: Option<echo::Filter>,
     attenuation: f32,
 }
 impl Mixer {
-    #[cfg(test)]
-    pub fn tone() -> Self {
-        let track = Track {
-            buf: Default::default(),
-            epoch: Instant::now(),
+    pub fn tracks(&self) -> impl ExactSizeIterator<Item = &Track> {
+        self.tracks.iter().map(|(track, _)| track)
+    }
+
+    pub fn new(computer: Option<(Track, f32)>, microphone: Option<(Track, f32)>) -> Self {
+        let echo = match (&computer, &microphone) {
+            (Some((_, output)), Some((_, mic))) if *mic > 0. => {
+                Some(echo::Filter::new(*output, *mic))
+            }
+            _ => None,
         };
-        track.buf.lock().unwrap().samples = (0..RATE * 4)
-            .map(|n| [(n as f32 * 0.063).sin() * 0.2; 2])
-            .collect();
         Self {
-            tracks: vec![(track, 1.)],
+            tracks: computer.into_iter().chain(microphone).collect(),
+            echo,
             attenuation: 1.,
         }
     }
+    #[cfg(test)]
+    pub fn tone() -> Self {
+        let track = Track::new();
+        track.buf.lock().unwrap().samples = (0..RATE * 4)
+            .map(|n| [(n as f32 * 0.063).sin() * 0.2; 2])
+            .collect();
+        Self::new(Some((track, 1.)), None)
+    }
+    // Calls consume consecutive input ranges. With echo cancellation, incomplete
+    // blocks are held until the next call or finish().
     pub fn pcm(&mut self, since: Instant, offset: usize, count: usize) -> Vec<u8> {
         let mut buf = vec![[0.; 2]; count];
+        if let Some(filter) = &mut self.echo {
+            let mut mic = vec![[0.; 2]; count];
+            let output_id = self.tracks[0].0.mix(since, offset, &mut buf, 1.);
+            let mic_id = self.tracks[1].0.mix(since, offset, &mut mic, 1.);
+            let mixed = filter.push(&buf, &mic, [output_id, mic_id]);
+            return self.limit(&mixed);
+        }
         for (track, gain) in &self.tracks {
-            track.mix(since, offset, &mut buf, *gain)
+            track.mix(since, offset, &mut buf, *gain);
         }
         self.limit(&buf)
+    }
+    pub fn finish(&mut self) -> Vec<u8> {
+        let Some(filter) = &mut self.echo else {
+            return Vec::new();
+        };
+        let tail = filter.finish();
+        self.limit(&tail)
     }
     fn limit(&mut self, buf: &[Stereo]) -> Vec<u8> {
         let mut pcm = Vec::with_capacity(buf.len() * 4);
@@ -346,6 +383,60 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn single_sources_and_muted_mic_bypass_echo_processing() {
+        let epoch = Instant::now();
+        let track = Track {
+            epoch,
+            buf: Default::default(),
+        };
+        track.receive_at(&[0.25f32; 480], 1, 48000, epoch + Duration::from_millis(10));
+        let source = Some((track.clone(), 2.));
+        for mut mixer in [
+            Mixer::new(source.clone(), None),
+            Mixer::new(None, source.clone()),
+            Mixer::new(source, Some((track, 0.))),
+        ] {
+            assert!(mixer.echo.is_none());
+            assert_eq!(mixer.pcm(epoch, 0, 480), 16383i16.to_le_bytes().repeat(960));
+            assert!(mixer.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn dual_source_timeline_preserves_stereo_and_flushes_every_remainder() {
+        let epoch = Instant::now();
+        for frames in 1..=3 {
+            let computer = Track {
+                epoch,
+                buf: Default::default(),
+            };
+            let mic = Track {
+                epoch,
+                buf: Default::default(),
+            };
+            let mut mixer = Mixer::new(Some((computer.clone(), 0.5)), Some((mic.clone(), 2.)));
+            let mut pcm = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..frames {
+                let mut raw = vec![0f32; 3200];
+                raw[2] = 0.5;
+                raw[3199] = -0.25;
+                let end = epoch + Duration::from_secs_f64((i + 1) as f64 / 30.);
+                computer.receive_at(&raw, 2, 48000, end);
+                mic.receive_at(&[0f32; 1600], 1, 48000, end);
+                expected.extend(
+                    raw.iter()
+                        .flat_map(|s| ((*s * 0.5 * 32767.) as i16).to_le_bytes()),
+                );
+                pcm.extend(mixer.pcm(epoch, i * 1600, 1600));
+            }
+            pcm.extend(mixer.finish());
+            assert_eq!(pcm.len(), expected.len());
+            assert_eq!(pcm, expected);
+        }
+    }
+
     #[test]
     fn headphones_reconnect_and_microphone_stays_pinned() {
         let mut computer = Route::Computer;

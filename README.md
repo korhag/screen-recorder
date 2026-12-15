@@ -53,7 +53,9 @@ Portable ZIP builds remain independent of this launcher.
 
 On macOS use Command in place of Ctrl. Linux uses the desktop selection dialog. Where global shortcuts are unavailable, reopen the recorder to stop. The window title shows elapsed time.
 
-**Computer** records the default audio output, including sound from other apps. **Microphone** records your default microphone. Uncheck either to mute. Each slider runs from 0% to 500%. Click a percentage to type a value. A peak limiter protects the combined mix. Set levels before recording. Use headphones to avoid recording speaker sound twice.
+**Computer** records the default audio output, including sound from other apps. **Microphone** records your default microphone. Uncheck either to mute. Each slider runs from 0% to 500%. Click a percentage to type a value. A peak limiter protects the combined mix. Set levels before recording.
+
+With both sources enabled, the recorder automatically reduces speaker sound picked up by the microphone. It uses the computer audio as a reference before applying the volume sliders. The filter runs locally and applies to both the original video and WhatsApp copies. It can take a moment to adapt when playback starts or a device reconnects. If you still hear an echo, lower the speaker volume or use headphones.
 
 Enable **Webcam** to preview the first camera, even before choosing a screen or window. **Starting webcam…** is normal during the first five seconds. The camera name appears when frames arrive. Choose a screen or window to record, then drag the camera picture and use the purple corner to resize it. The position and size are remembered. Enable the camera explicitly for each recording. **Clear** releases the preview devices.
 
