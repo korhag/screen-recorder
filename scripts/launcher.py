@@ -15,7 +15,19 @@ WINDOWS = sys.platform == "win32"
 EXT = ".exe" if WINDOWS else ""
 APP = "Screen Recorder" + EXT
 FFMPEG = "ffmpeg" + EXT
-ROOT = (Path(os.environ["LOCALAPPDATA"]) / "ScreenRecorder" if WINDOWS else
+
+
+def windows_root(local):
+    # Packaged terminals can redirect new AppData files into a private cache.
+    # Per-user Programs is visible to Explorer and the Start menu.
+    root = local / "Programs/ScreenRecorder"
+    legacy = local / "ScreenRecorder"
+    if not (root / "install.json").is_file() and (legacy / "install.json").is_file():
+        return legacy
+    return root
+
+
+ROOT = (windows_root(Path(os.environ["LOCALAPPDATA"])) if WINDOWS else
         Path.home() / ".local/share/screen-recorder")
 STATE = ROOT / "install.json"
 LOG = ROOT / "update.log"
@@ -251,35 +263,6 @@ def icon():
         atomic(ROOT / "recorder.png", png)
 
 
-
-def build_window(source, expected):
-    import tkinter as tk
-    from tkinter import ttk
-    from concurrent.futures import ThreadPoolExecutor
-    from queue import SimpleQueue
-    window = tk.Tk()
-    window.title("Updating Screen Recorder")
-    window.protocol("WM_DELETE_WINDOW", window.iconify)
-    label = ttk.Label(window, text="Checking workspace…", width=55, wraplength=360, padding=16)
-    label.pack()
-    bar = ttk.Progressbar(window, mode="indeterminate")
-    bar.pack(fill="x", padx=16, pady=12)
-    bar.start()
-    messages = SimpleQueue()
-    with ThreadPoolExecutor(1) as worker:
-        job = worker.submit(stage, source, expected, messages.put)
-        def refresh():
-            while not messages.empty():
-                label.config(text=messages.get())
-            if job.done():
-                window.destroy()
-            else:
-                window.after(150, refresh)
-        refresh()
-        window.mainloop()
-        return job.result()
-
-
 class StartupError(RuntimeError):
     pass
 
@@ -299,34 +282,37 @@ def supervise(source, current, session, error=""):
                                  env=dict(os.environ, SCREEN_RECORDER_SESSION=str(session)))
     except OSError as exc:
         raise StartupError(str(exc)) from exc
-    deadline = 0
+    started = session / "started"
+    check = session / "check"
+    update = session / "update"
+    first_check = True
     candidate = None
     while child.poll() is None:
-        check = session / "check"
-        update = session / "update"
-        if not candidate and (time.monotonic() >= deadline or check.exists() or update.exists()):
+        # Wait for the first frame. After that, only explicit requests read the project.
+        if not candidate and ((first_check and started.exists()) or check.exists() or update.exists()):
+            first_check = False
             manual = check.exists()
-            check.unlink(missing_ok=True)
             requested = update.exists()
-            update.unlink(missing_ok=True)
+            if manual or requested:
+                report("Checking project folder…", busy=True, available=False, error="")
+                if manual:
+                    check.unlink(missing_ok=True)
+                if requested:
+                    update.unlink(missing_ok=True)
             try:
                 expected = revision(source)
-                if manual or requested or running == expected:
-                    status["error"] = ""
                 if running == expected:
-                    report("Up to date.", available=False)
+                    report("Up to date.", busy=False, available=False)
                 elif requested:
-                    status.update(busy=True, available=False)
                     candidate = stage(source, expected, report)
                     report("Update ready. Restarting when idle…", busy=False, ready=True)
                 else:
-                    report(f"Build {expected[:10]} is available.", available=True)
+                    report(f"Build {expected[:10]} is available.", busy=False, available=True)
             except Exception as exc:
-                report("Update failed. Check the project folder and retry.", busy=False,
-                       error=str(exc), available=requested)
-            deadline = time.monotonic() + 30
+                report("Update failed." if requested else "Could not check the project folder.",
+                       busy=False, error=str(exc), available=requested)
         time.sleep(.35)
-    if not (session / "started").exists():
+    if not started.exists():
         raise StartupError(f"Build {running[:10]} failed to open. Run the installer to repair.")
     if child.returncode == 0 and (session / "restart").exists():
         return candidate
@@ -350,21 +336,15 @@ def launch(install=False):
     state, current, previous = installed()
     if not current:
         current, previous = previous, None
-    source = SCRIPT.parents[1] if install else Path(state["source"])
+    if install:
+        source = SCRIPT.parents[1]
+        candidate = stage(source, revision(source), lambda msg: print(msg, flush=True))
+        activate(source, candidate, current)
+    else:
+        if not current:
+            raise StartupError("No working build found. Run the installer to repair Screen Recorder.")
+        source = Path(state["source"])
     error = ""
-    try:
-        expected = revision(source)
-        if install or not current or json.loads((current / "revision.json").read_text()) != expected:
-            if install:
-                candidate = stage(source, expected, lambda msg: print(msg, flush=True))
-            else:
-                candidate = build_window(source, expected)
-            activate(source, candidate, current)
-            previous, current = current, candidate
-    except Exception as exc:
-        if install or not current:
-            raise
-        error = str(exc)
     # Older launchers only refreshed the executable and launcher.py during updates.
     # Migrate their links once, without rewriting shortcuts on every app launch.
     marker = ROOT / "shortcut-id"

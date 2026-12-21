@@ -33,8 +33,6 @@ class InstallerTests(unittest.TestCase):
         self.patch(patch.object(Path, "home", return_value=self.home))
         self.patch(patch.object(shutil, "which", return_value=None))
         self.run = self.patch(patch.object(app, "run", side_effect=self.commands))
-        self.build = self.patch(patch.object(app, "build_window",
-                                           side_effect=lambda s, r: app.stage(s, r, lambda _: None)))
         self.root.mkdir()
         for folder in ("Desktop", "Programs"):
             (self.home / folder).mkdir()
@@ -60,6 +58,31 @@ class InstallerTests(unittest.TestCase):
             vendor.mkdir(parents=True)
             (vendor / "ffmpeg-test").write_text("encoder")
 
+    def simulate(self, *actions):
+        """Drive the real launcher, standing in for the recorder's session signals."""
+        steps = iter(actions)
+        statuses = []
+
+        def start(args, *, env, **kwargs):
+            session = Path(env["SCREEN_RECORDER_SESSION"])
+
+            def poll():
+                statuses.append(json.loads((session / "status.json").read_text()))
+                action = next(steps)
+                if action and action != "exit":
+                    (session / action).touch()
+                return 0 if action in ("exit", "restart") else None
+
+            child = Mock(returncode=0)
+            child.poll.side_effect = poll
+            return child
+
+        with patch.object(app, "subprocess") as process, patch.object(app.time, "sleep"):
+            process.Popen.side_effect = start
+            app.launch()
+        self.assertEqual(list(steps), [])
+        return statuses
+
     def test_install_repair_update_and_uninstall(self):
         settings = self.home / "settings.json"
         settings.write_text("saved")
@@ -73,30 +96,28 @@ class InstallerTests(unittest.TestCase):
             (self.root / "shortcut-id").unlink()
             for link in links:
                 link.unlink()
-        with patch.object(app, "supervise", return_value=None) as supervisor:
-            app.launch()
-            self.build.assert_not_called()
-            if app.WINDOWS:
-                self.verify_windows_links()
-            old = app.installed()[1]
-            self.code.write_text("fn main() { }")
-            app.launch()
-            self.build.assert_called_once()
-            _, current, previous = app.installed()
-            self.assertEqual(old, previous)
-            self.assertNotEqual(current, previous)
-            if app.WINDOWS:
-                self.verify_windows_links()
-            self.code.write_text("broken")
-            app.launch()
-            self.assertEqual(supervisor.call_args.args[1], current)
-            self.assertIn("compile failure", supervisor.call_args.args[3])
-            self.source.rename(self.home / "moved")
-            app.launch()
-            self.assertEqual(supervisor.call_args.args[1], current)
-            supervisor.side_effect = [app.StartupError("failed to start"), None]
-            app.launch()
-            self.assertEqual(app.installed()[1], previous)
+        self.simulate("started", "exit")
+        if app.WINDOWS:
+            self.verify_windows_links()
+        old = app.installed()[1]
+        self.code.write_text("fn main() { }")
+        statuses = self.simulate("started", "update", "restart", "started", "exit")
+        self.assertTrue(statuses[1]["available"])
+        self.assertTrue(statuses[2]["ready"])
+        self.assertFalse(statuses[-1]["available"])
+        _, current, previous = app.installed()
+        self.assertEqual(old, previous)
+        self.assertNotEqual(current, previous)
+        if app.WINDOWS:
+            self.verify_windows_links()
+        self.source.rename(self.home / "moved")
+        status = self.simulate("started", "exit")[-1]
+        self.assertFalse(status["available"])
+        self.assertTrue(status["error"])
+        self.assertEqual(app.installed()[1], current)
+        # A build that exits before its first frame rolls back to the last working one.
+        self.simulate("exit", "started", "exit")
+        self.assertEqual(app.installed()[1], previous)
         app.uninstall()
         self.assertTrue(all(not link.exists() for link in links))
         self.assertFalse(app.STATE.exists())
@@ -132,25 +153,44 @@ class InstallerTests(unittest.TestCase):
         with app.exclusive(), self.assertRaises(RuntimeError), app.exclusive():
             self.fail("duplicate launch")
 
-    def test_running_update(self):
+    def test_windows_programs_folder_and_legacy_installations(self):
+        preferred = self.home / "Programs/ScreenRecorder"
+        legacy = self.home / "ScreenRecorder"
+        self.assertEqual(app.windows_root(self.home), preferred)
+        legacy.mkdir()
+        (legacy / "install.json").touch()
+        self.assertEqual(app.windows_root(self.home), legacy)
+        preferred.mkdir()
+        (preferred / "install.json").touch()
+        self.assertEqual(app.windows_root(self.home), preferred)
+
+    def test_check_once_after_opening_and_again_on_request(self):
         current = app.stage(self.source, app.revision(self.source), lambda _: None)
-        session = self.root / "session"
-        session.mkdir()
-        (session / "started").touch()
+        app.activate(self.source, current, None)
+        (self.root / "shortcut-id").touch()
         self.code.write_text("new code")
-        child = Mock(returncode=0)
-        def poll():
-            status = json.loads((session / "status.json").read_text())
-            if status["ready"]:
-                (session / "restart").touch()
-                return 0
-            if status["available"]:
-                (session / "update").touch()
-            return None
-        with patch.object(app.subprocess, "Popen", return_value=child), patch.object(app.time, "sleep"):
-            child.poll.side_effect = lambda: poll() if child.poll.call_count <= 3 else self.fail()
-            new = app.supervise(self.source, current, session)
-        self.assertEqual((new / app.APP).read_text(), "new code")
+        with patch.object(app, "stage") as build, patch.object(app, "revision", wraps=app.revision) as read:
+            with patch.object(app.time, "monotonic", side_effect=range(0, 1000, 60)):
+                statuses = self.simulate(None, "started", None, None, "check", "exit")
+            self.assertFalse(statuses[1]["available"])
+            self.assertTrue(statuses[2]["available"])
+            self.assertEqual(read.call_count, 2)
+            build.assert_not_called()
+        self.assertEqual(app.installed()[1], current)
+
+    def test_update_uses_latest_files_and_recovers_from_failure(self):
+        current = app.stage(self.source, app.revision(self.source), lambda _: None)
+        app.activate(self.source, current, None)
+        (self.root / "shortcut-id").touch()
+        self.code.write_text("broken")
+        failed = self.simulate("started", "update", "exit")[-1]
+        self.assertIn("compile failure", failed["error"])
+        self.assertTrue(failed["available"])
+        self.assertFalse(failed["ready"] or failed["busy"])
+        self.assertEqual(app.installed()[1], current)
+        self.code.write_text("fixed")
+        self.simulate("started", "update", "restart", "started", "exit")
+        self.assertEqual((app.installed()[1] / app.APP).read_text(), "fixed")
         self.assertEqual((current / app.APP).read_text(), "fn main() {}")
 
     @unittest.skipUnless(shutil.which("cargo"), "requires Rust")
@@ -175,17 +215,16 @@ class InstallerTests(unittest.TestCase):
         self.run.side_effect = commands
         first = app.stage(self.source, app.revision(self.source), lambda _: None)
         app.activate(self.source, first, None)
-        with patch.object(app, "supervise", return_value=None) as supervisor:
-            self.code.write_text('fn main() { println!("updated"); }')
-            app.launch()
-            _, updated, previous = app.installed()
-            self.assertEqual(previous, first)
-            self.assertEqual(subprocess.check_output([updated / app.APP]).strip(), b"updated")
-            self.code.write_text("broken")
-            app.launch()
-            self.assertEqual(supervisor.call_args.args[1], updated)
-            self.assertTrue(supervisor.call_args.args[3])
-            self.assertEqual(app.installed()[1], updated)
+        (self.root / "shortcut-id").touch()
+        self.code.write_text('fn main() { println!("updated"); }')
+        self.simulate("started", "update", "restart", "started", "exit")
+        _, updated, previous = app.installed()
+        self.assertEqual(previous, first)
+        self.assertEqual(subprocess.check_output([updated / app.APP]).strip(), b"updated")
+        self.code.write_text("broken")
+        failed = self.simulate("started", "update", "exit")[-1]
+        self.assertTrue(failed["error"])
+        self.assertEqual(app.installed()[1], updated)
 
 
 if __name__ == "__main__":

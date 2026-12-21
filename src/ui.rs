@@ -45,7 +45,7 @@ pub fn style(ctx: &Context) {
 pub fn duration(t: u64) -> String {
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
-fn muted(s: impl Into<String>) -> RichText {
+pub(super) fn muted(s: impl Into<String>) -> RichText {
     RichText::new(s).size(13.).color(SECOND)
 }
 fn button(ui: &mut Ui, label: &str, color: C) -> Response {
@@ -234,6 +234,27 @@ fn camera_status(ui: &mut Ui, feed: &Feed, details: &mut bool, setup: bool) {
         }
     }
 }
+// Keep the version within reach even when the recording controls need to scroll.
+pub(super) fn footer(ctx: &Context, updates: Option<&mut crate::updates::Updates>, state: State) {
+    TopBottomPanel::bottom("version")
+        .exact_height(44.)
+        .show_separator_line(true)
+        .frame(
+            Frame::new()
+                .fill(C::WHITE)
+                .inner_margin(Margin::symmetric(20, 8)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(updates) = updates {
+                    updates.indicator(ui, state);
+                } else {
+                    ui.label(muted(format!("v{}", crate::updates::VERSION)));
+                }
+            });
+        });
+}
+
 impl App {
     fn browse(&mut self, window: bool) {
         self.filter.clear();
@@ -262,11 +283,6 @@ impl App {
                     let dir = encode::folder();
                     let _ = std::fs::create_dir_all(&dir);
                     self.open(&dir)
-                }
-                if let Some(updates) = &mut self.updates {
-                    updates.indicator(ui);
-                } else {
-                    ui.label(muted(format!("v{}", crate::updates::VERSION)));
                 }
             });
         });
@@ -309,7 +325,7 @@ impl App {
     }
     fn preview(&mut self, ui: &mut Ui) -> bool {
         let w = ui.available_width();
-        let h = (ui.ctx().screen_rect().height() - 445.).clamp(165., w * 0.62);
+        let h = (ui.ctx().available_rect().height() - 435.).clamp(165., w * 0.62);
         let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let p = ui.painter_at(r);
         p.rect_filled(r, 10, C::from_rgb(28, 31, 47));
@@ -590,8 +606,12 @@ impl App {
         });
     }
     pub fn draw(&mut self, ctx: &Context) {
+        footer(ctx, self.updates.as_mut(), self.state);
         CentralPanel::default()
-            .frame(Frame::new().fill(C::WHITE).inner_margin(20))
+            .frame(Frame::new().fill(C::WHITE).inner_margin(Margin {
+                bottom: 0,
+                ..Margin::same(20)
+            }))
             .show(ctx, |ui| {
                 self.header(ui);
                 ScrollArea::vertical()

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-21
+
+### Changed
+
+- The installed recorder opens immediately and checks the local project once after launch. Click **Update & restart** beside the version at the bottom to switch builds.
+- Updates wait for recording, saving and export to finish. If a warning or error needs attention, the result stays visible until you choose to restart.
+- New Windows installations use the per-user Programs folder so Start menu shortcuts can find the app outside the terminal that installed it.
+
 ## 0.2.0 — 2026-12-15
 
 ### Added

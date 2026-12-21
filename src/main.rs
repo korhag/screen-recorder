@@ -329,6 +329,11 @@ impl App {
                     self.state = State::Finishing;
                 }
                 Event::Saved(saved) => {
+                    if saved.partial || saved.note.is_some() {
+                        if let Some(updates) = &mut self.updates {
+                            updates.pause_restart();
+                        }
+                    }
                     if self.prefs.share {
                         self.state = State::Sharing;
                         let tx = self.tx.clone();
@@ -350,6 +355,9 @@ impl App {
                     self.state = State::Done
                 }
                 Event::Error(e) => {
+                    if let Some(updates) = &mut self.updates {
+                        updates.pause_restart();
+                    }
                     self.restore(ctx);
                     self.error = Some(e);
                     self.state = State::Done

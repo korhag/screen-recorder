@@ -2,13 +2,14 @@
 
 ## Install from a local project folder
 
-Keep this folder in a permanent location. Only use a trusted checkout. Opening the
-shortcut builds and runs local code, including uncommitted edits.
+Keep this folder in a permanent location. Only use a trusted checkout. Installing
+or choosing to update builds and runs local code, including uncommitted edits.
 
 - **Windows x64** — Double-click **Install.cmd**. Setup checks for Python 3.10+
   with Tk and pip, Rust and Visual Studio C++ Build Tools with a Windows SDK.
   It uses winget for missing tools. Accept any required system installer prompts.
-  The app is installed under `%LOCALAPPDATA%\ScreenRecorder`.
+  New installations use `%LOCALAPPDATA%\Programs\ScreenRecorder`. Existing
+  installations in `%LOCALAPPDATA%\ScreenRecorder` keep their original location.
 - **Linux x64** — Run **Install.sh** as your desktop user. If prompted, choose
   **Run in Terminal**. If the file opens as text, run `bash Install.sh` from
   the project folder. Debian and Ubuntu use sudo for missing system packages.
@@ -30,16 +31,26 @@ The new pin uses the same updater across builds.
 
 ### Updates
 
-Use the same shortcut each time. The launcher compares file contents on startup,
-builds changed code locally, and keeps the previous build for recovery. It never
-pulls from GitHub. If the project is unavailable or a build fails, you can keep
-using the installed copy. Open the version link beside **Recordings** for details.
-Build output is in `update.log` inside the installation folder.
+Open **Screen Recorder** from Start or the desktop. The installed copy opens
+immediately. The launcher checks the local project once after the window opens.
+It detects changes even when the version number stays the same. It never pulls
+from GitHub. To check again, click the version at the bottom of the window
+and choose **Check for updates**.
 
-While open, the launcher checks every 30 seconds. Click the version link or
-**Update**, then **Check for updates** or **Update & Restart**. Restart waits
-until the recorder is idle, including completion of any share export. Preferences
-are saved. Reselect the capture source and camera after restarting.
+When changes are available, a small **Update & restart** tag appears beside the
+version. Click it once to build, verify and reopen the new copy. Keep using the
+same shortcut. Your recordings and preferences stay in place. Reselect the
+capture source and camera after restarting.
+
+The tag stays hidden during countdown, recording, saving and export. If you
+start recording during an update, the restart waits for the video and any share
+clips. If a recording ends with a warning or error, review the result and click
+**Restart now** when you’re ready.
+
+If the project is unavailable or the build fails, keep using the installed copy.
+Click the version for details. Build output is in `update.log` inside the
+installation folder. The launcher keeps the previous build for recovery if
+the new one fails to open.
 
 To remove the installed app and shortcuts, close the recorder and run
 **Uninstall.cmd** or **Uninstall.sh** from the project folder. Recordings,
