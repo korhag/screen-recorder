@@ -16,9 +16,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod audio_only;
+pub use audio_only::{AudioFormat, AudioJob};
+
 pub const CAP: u64 = 60_000_000;
 const FPS: usize = 30;
 pub fn folder() -> PathBuf {
+    if cfg!(test) {
+        return PathBuf::from("target/test-recordings");
+    }
     let user = directories::UserDirs::new().expect("No home directory");
     user.video_dir()
         .map(Path::to_owned)
@@ -244,12 +250,12 @@ pub struct Job {
 }
 pub struct Saved {
     pub path: PathBuf,
-    pub frames: usize,
+    pub video_frames: Option<usize>,
     pub note: Option<String>,
     pub partial: bool,
 }
 
-fn reserve(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+fn reserve(dir: &Path, extension: &str) -> Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(dir)?;
     let base = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
     for i in 0..1000 {
@@ -258,7 +264,7 @@ fn reserve(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         } else {
             format!("{base} ({i})")
         };
-        let original = dir.join(format!("{name}.mp4"));
+        let original = dir.join(format!("{name}.{extension}"));
         let tmp = dir.join(format!(".{name}.recording"));
         if original.exists() {
             continue;
@@ -309,15 +315,46 @@ fn video_pipe(tmp: &Path, size: Size, encoder: &str, prefix: &str) -> Result<Pip
     )
 }
 
-fn audio_pipe(path: &Path) -> Result<Pipe> {
-    Pipe::new(
-        command()
-            .args([
-                "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-c:a", "aac", "-b:a",
-                "160k", "-f", "adts",
-            ])
-            .arg(path),
-    )
+fn audio_pipe(path: &Path, format: AudioFormat) -> Result<Pipe> {
+    let mut cmd = command();
+    cmd.args([
+        "-f",
+        "s16le",
+        "-ar",
+        &RATE.to_string(),
+        "-ac",
+        "2",
+        "-i",
+        "pipe:0",
+    ]);
+    match format {
+        // Keep a recoverable AAC stream until the final M4A or MP4 is ready.
+        AudioFormat::M4a => cmd.args(["-c:a", "aac", "-b:a", "160k", "-f", "adts"]),
+        AudioFormat::Mp3 => cmd.args(["-c:a", "libmp3lame", "-b:a", "160k"]),
+        AudioFormat::Wav => cmd.args(["-c:a", "pcm_s16le", "-rf64", "auto"]),
+    };
+    Pipe::new(cmd.arg(path))
+}
+
+fn audio_note(mixer: &Mixer) -> Option<String> {
+    let mut glitches = 0;
+    let mut interrupted = false;
+    for track in mixer.tracks() {
+        let (lost, n) = track.interrupted();
+        interrupted |= lost;
+        glitches += n;
+    }
+    let msg = if interrupted {
+        "An audio device was unavailable. Missing samples were replaced with silence.".to_string()
+    } else if glitches > 0 {
+        format!(
+            "Recovered from {glitches} audio buffer interruption(s). Short gaps may be audible."
+        )
+    } else {
+        return None;
+    };
+    crate::diagnostic(&msg);
+    Some(msg)
 }
 
 fn frame_count(progress: &str) -> Result<usize> {
@@ -521,7 +558,7 @@ impl Job {
         finishing: impl FnOnce(),
         mut pace: impl FnMut(usize, Instant, &Pipe) -> bool,
     ) -> Result<Saved> {
-        let (path, tmp) = reserve(&self.dir)?;
+        let (path, tmp) = reserve(&self.dir, "mp4")?;
         let audio = tmp.join("sound.aac");
         let mut notes = Vec::<String>::new();
         let mut writer = video_pipe(&tmp, self.size, &self.encoder, "video")
@@ -539,7 +576,7 @@ impl Job {
         let mut sound = if self.mixer.tracks().len() == 0 {
             None
         } else {
-            match audio_pipe(&audio) {
+            match audio_pipe(&audio, AudioFormat::M4a) {
                 Ok(pipe) => Some(pipe),
                 Err(e) => {
                     crate::diagnostic(&e.to_string());
@@ -683,23 +720,7 @@ impl Job {
         if webcam_gap {
             notes.push("Webcam was unavailable for part of the recording.".into());
         }
-        let mut glitches = 0;
-        let mut interrupted = false;
-        for track in self.mixer.tracks() {
-            let (lost, n) = track.interrupted();
-            interrupted |= lost;
-            glitches += n;
-        }
-        if glitches > 0 || interrupted {
-            let msg = if interrupted {
-                "An audio device was unavailable. Missing samples were replaced with silence."
-                    .to_string()
-            } else {
-                format!("Recovered from {glitches} audio buffer interruption(s). Short gaps may be audible.")
-            };
-            crate::diagnostic(&msg);
-            notes.push(msg);
-        }
+        notes.extend(audio_note(&self.mixer));
         let sound_file = fs::metadata(&audio)
             .is_ok_and(|m| m.len() > 0)
             .then_some(audio.as_path());
@@ -740,7 +761,7 @@ impl Job {
         }
         Ok(Saved {
             path,
-            frames: result.frames,
+            video_frames: Some(result.frames),
             note: (!notes.is_empty()).then(|| notes.join("\n")),
             partial: failed || source_lost,
         })
@@ -961,9 +982,9 @@ mod tests {
                 true
             },
         )?;
-        assert_eq!(saved.frames, 151);
+        assert_eq!(saved.video_frames, Some(151));
         assert!(saved.note.is_none());
-        let clips = share(&saved.path, saved.frames)?;
+        let clips = share(&saved.path, saved.video_frames.unwrap())?;
         assert_eq!(clips.len(), 1);
         for video in [&saved.path, &clips[0]] {
             let decoded = command()
@@ -999,7 +1020,7 @@ mod tests {
     #[ignore = "requires FFmpeg"]
     fn short_audio_cannot_truncate_recovered_video() -> Result<()> {
         let job = synthetic_job();
-        let (_, tmp) = reserve(&job.dir)?;
+        let (_, tmp) = reserve(&job.dir, "mp4")?;
         let mut video = video_pipe(&tmp, job.size, &job.encoder, "video")?;
         let picture = job.display.latest().unwrap();
         for _ in 0..90 {
@@ -1007,7 +1028,7 @@ mod tests {
         }
         video.close()?;
         let path = tmp.join("sound.aac");
-        let mut audio = audio_pipe(&path)?;
+        let mut audio = audio_pipe(&path, AudioFormat::M4a)?;
         audio.send(&vec![0; RATE * 4 / 2])?;
         audio.close()?;
         let recovered = assemble(&tmp, None, true, Some(&path), 90)?;
@@ -1019,7 +1040,7 @@ mod tests {
     #[ignore = "requires FFmpeg"]
     fn damaged_audio_preserves_all_video() -> Result<()> {
         let job = synthetic_job();
-        let (_, tmp) = reserve(&job.dir)?;
+        let (_, tmp) = reserve(&job.dir, "mp4")?;
         let mut pipe = video_pipe(&tmp, job.size, &job.encoder, "video")?;
         let picture = job.display.latest().unwrap();
         for _ in 0..60 {
@@ -1074,8 +1095,8 @@ mod tests {
             assert!(start.elapsed() >= Duration::from_secs(3600));
         }
         assert!(saved.note.is_none(), "{:?}", saved.note);
-        assert_eq!(saved.frames, 3600 * FPS);
-        assert_eq!(verify(&saved.path)?, saved.frames);
+        assert_eq!(saved.video_frames, Some(3600 * FPS));
+        assert_eq!(verify(&saved.path)?, saved.video_frames.unwrap());
         println!("Hour test: {}", saved.path.display());
         Ok(())
     }
@@ -1247,8 +1268,8 @@ mod tests {
         assert_eq!(failures, 2);
         assert!(saved.partial);
         assert!(saved.note.unwrap().contains("recoverable portion"));
-        assert_eq!(verify(&saved.path)?, saved.frames);
-        assert!(saved.frames >= 240);
+        assert_eq!(verify(&saved.path)?, saved.video_frames.unwrap());
+        assert!(saved.video_frames.unwrap() >= 240);
         Ok(())
     }
 
@@ -1319,15 +1340,15 @@ mod tests {
         )?;
         assert_eq!(saved.note.as_deref(), Some("Window closed"));
         assert!(saved.partial);
-        assert_eq!(verify(&saved.path)?, saved.frames);
-        assert_eq!(share(&saved.path, saved.frames)?.len(), 1);
+        assert_eq!(verify(&saved.path)?, saved.video_frames.unwrap());
+        assert_eq!(share(&saved.path, saved.video_frames.unwrap())?.len(), 1);
         Ok(())
     }
     #[test]
     #[ignore = "requires FFmpeg"]
     fn long_share() -> Result<()> {
         let dir = std::env::current_dir()?.join("target/test-recordings");
-        let (path, tmp) = reserve(&dir)?;
+        let (path, tmp) = reserve(&dir, "mp4")?;
         run(command()
             .args([
                 "-f",
@@ -1391,12 +1412,13 @@ mod tests {
             },
             || {},
         )?;
-        assert_eq!(verify(&saved.path)?, saved.frames);
-        let single = share(&saved.path, saved.frames)?;
+        let frames = saved.video_frames.unwrap();
+        assert_eq!(verify(&saved.path)?, frames);
+        let single = share(&saved.path, frames)?;
         assert_eq!(single.len(), 1);
-        let (unused, tmp) = reserve(saved.path.parent().unwrap())?;
+        let (unused, tmp) = reserve(saved.path.parent().unwrap(), "mp4")?;
         let clips = split(&tmp, &single[0], 2)?;
-        assert_eq!(verify(&clips[0])? + verify(&clips[1])?, saved.frames);
+        assert_eq!(verify(&clips[0])? + verify(&clips[1])?, frames);
         assert!(!unused.exists());
         assert_eq!(clips.len(), 2);
         assert!(clips.iter().all(|p| fs::metadata(p).unwrap().len() < CAP));

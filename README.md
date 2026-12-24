@@ -59,12 +59,28 @@ Portable ZIP builds remain independent of this launcher.
 
 ## Record in two steps
 
-1. Select **Entire screen** for one monitor or **App window** for one window. Check the preview. On Windows you can also focus an app and press **Ctrl + Shift + F9**. Switching apps keeps the original window selected.
+1. Choose **Audio only** to record sound without capturing a screen or webcam. Select **Computer**, **Microphone** or both, then choose **M4A**, **MP3** or **WAV**. For video, select **Entire screen** for one monitor or **App window** for one window and check the preview.
 2. Click **Start recording**. After three seconds the recorder minimizes. Stop with **Ctrl + Shift + F10**, the red tray menu, or by reopening the recorder and pressing **Stop recording**.
 
-On macOS use Command in place of Ctrl. Linux uses the desktop selection dialog. Where global shortcuts are unavailable, reopen the recorder to stop. The window title shows elapsed time.
+On Windows you can also focus an app and press **Ctrl + Shift + F9** to select its window for video. Switching apps keeps the original window selected. On macOS use Command in place of Ctrl. Linux uses the desktop selection dialog for video. Where global shortcuts are unavailable, reopen the recorder to stop. The window title shows elapsed time.
 
 **Computer** records the default audio output, including sound from other apps. **Microphone** records your default microphone. Uncheck either to mute. Each slider runs from 0% to 500%. Click a percentage to type a value. A peak limiter protects the combined mix. Set levels before recording.
+
+### Audio only
+
+Choosing **Audio only** closes any screen and webcam previews. Check the level meters and keep at least one available input enabled above 0%. You can start while the computer is quiet. Click **Clear** to release the inputs.
+
+The recorder saves one file in **Recordings**. If both inputs are on, you hear them together. The first recording defaults to **M4A**. The app remembers your last format, including after a restart.
+
+| Format | Audio | Approximate size per hour |
+| --- | --- | ---: |
+| M4A | AAC at 160 kbps | 72 MB |
+| MP3 | MP3 at 160 kbps | 72 MB |
+| WAV | Uncompressed 16-bit stereo at 48 kHz | 691 MB |
+
+Audio recordings skip **Create WhatsApp copy**. Your video settings stay in place.
+
+### Echo reduction and webcam
 
 With both sources enabled, the recorder automatically reduces speaker sound picked up by the microphone. It uses the computer audio as a reference before applying the volume sliders. The filter runs locally and applies to both the original video and WhatsApp copies. It can take a moment to adapt when playback starts or a device reconnects. If you still hear an echo, lower the speaker volume or use headphones.
 
@@ -74,7 +90,7 @@ If the camera fails, select **View details** for troubleshooting steps and the d
 
 ## If a device disconnects
 
-Screen capture continues while enabled devices reconnect. Computer audio follows
+Recording continues while enabled devices reconnect. Computer audio follows
 the default playback device. The microphone retries the original input. To choose
 a different microphone before recording, change the system default, then toggle
 **Microphone** off and on. Missing samples become silence. Disabled sources stay off.
@@ -96,7 +112,11 @@ and video segments. **Partial recording saved** means capture ended early.
 
 ## Files
 
-The **Recordings** button opens the Screen Recorder folder in Videos (Movies on macOS). The original MP4 keeps the entire frame, up to 1080p at 30 fps. A change in aspect ratio can add black padding. The window must remain open and unminimized. On Windows, minimizing the selected window ends the recording. Protected video may appear black. Keep the recorder minimized when capturing a whole display.
+The **Recordings** button opens the Screen Recorder folder in Videos (Movies on macOS). Audio and video files share this folder and use the date and time as their name.
+
+If an audio recording fails to save, keep the indicated `.recording` folder. Look for `sound.mp3`, `sound.wav` or, for M4A, the original `sound.aac` stream. To wrap that stream in M4A without encoding again, run `ffmpeg -n -f aac -i sound.aac -c:a copy -bsf:a aac_adtstoasc recovered.m4a` from the recovery folder.
+
+For video, the original MP4 keeps the entire frame, up to 1080p at 30 fps. A change in aspect ratio can add black padding. The window must remain open and unminimized. On Windows, minimizing the selected window ends the recording. Protected video may appear black. Keep the recorder minimized when capturing a whole display.
 
 **Create WhatsApp copy** exports a local H.264 MP4 up to 720p, with AAC audio when enabled. If the compressed copy reaches 60,000,000 bytes, the recorder splits it into numbered clips below that limit. Clips are decoded and their combined video frame count checked before the app marks them ready. WhatsApp may compress video further. Nothing is uploaded or sent automatically.
 

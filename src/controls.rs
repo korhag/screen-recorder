@@ -25,6 +25,7 @@ pub fn icon() -> egui::IconData {
         height: 64,
     }
 }
+#[cfg_attr(test, derive(Default))]
 pub struct Controls {
     _manager: Option<GlobalHotKeyManager>,
     pub select: bool,

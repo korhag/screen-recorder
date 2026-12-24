@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Audio only** records computer sound, the microphone or both together without screen or webcam capture. Choose M4A, MP3 or uncompressed WAV before starting. The recorder remembers the last format.
+
 ## 0.2.1 — 2026-12-21
 
 ### Changed

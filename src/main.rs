@@ -35,6 +35,8 @@ use video::{Feed, Overlay};
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Preferences {
     levels: [Level; 2],
+    #[serde(default)]
+    audio_format: encode::AudioFormat,
     cursor: bool,
     share: bool,
     overlay: Overlay,
@@ -52,6 +54,7 @@ impl Default for Preferences {
                     percent: 100,
                 },
             ],
+            audio_format: Default::default(),
             cursor: true,
             share: true,
             overlay: Default::default(),
@@ -59,6 +62,9 @@ impl Default for Preferences {
     }
 }
 fn config() -> PathBuf {
+    if cfg!(test) {
+        return PathBuf::from("target/test-recordings/settings.json");
+    }
     directories::ProjectDirs::from("", "", "Screen Recorder")
         .unwrap()
         .config_dir()
@@ -66,10 +72,7 @@ fn config() -> PathBuf {
 }
 fn diagnostic(detail: &str) {
     use std::io::Write;
-    #[cfg(not(test))]
     let path = config().with_file_name("recorder.log");
-    #[cfg(test)]
-    let path = PathBuf::from("target/test-recordings/recorder.log");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -92,6 +95,18 @@ impl Preferences {
             let _ = fs::write(path, data);
         }
     }
+}
+
+#[test]
+fn older_settings_keep_audio_levels_and_video_preferences() {
+    let mut prior = serde_json::to_value(Preferences::default()).unwrap();
+    prior.as_object_mut().unwrap().remove("audio_format");
+    prior["levels"][1]["percent"] = 175.into();
+    prior["share"] = false.into();
+    let prefs: Preferences = serde_json::from_value(prior).unwrap();
+    assert_eq!(prefs.audio_format, encode::AudioFormat::M4a);
+    assert_eq!(prefs.levels[1].percent, 175);
+    assert!(!prefs.share);
 }
 
 enum Event {
@@ -122,6 +137,11 @@ enum State {
     Sharing,
     Done,
 }
+enum Target {
+    None,
+    Audio,
+    Video(Source, Feed),
+}
 struct App {
     updates: Option<updates::Updates>,
     prefs: Preferences,
@@ -130,8 +150,7 @@ struct App {
     tx: Notify,
     rx: mpsc::Receiver<Event>,
     stop: Arc<AtomicBool>,
-    source: Option<Source>,
-    display: Option<Feed>,
+    target: Target,
     camera: Option<Feed>,
     camera_details: bool,
     inputs: [Option<Input>; 2],
@@ -149,24 +168,29 @@ struct App {
 }
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        ui::style(&ctx);
-        let (sender, rx) = mpsc::channel();
-        let tx = Notify(sender, ctx);
         let prefs = fs::read(config())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        Self::with_controls(cc.egui_ctx.clone(), prefs, controls::Controls::new)
+    }
+    fn with_controls(
+        ctx: egui::Context,
+        prefs: Preferences,
+        controls: impl FnOnce(Notify) -> controls::Controls,
+    ) -> Self {
+        ui::style(&ctx);
+        let (sender, rx) = mpsc::channel();
+        let tx = Notify(sender, ctx);
         Self {
             updates: updates::Updates::installed(),
             prefs,
             state: State::Setup,
-            controls: controls::Controls::new(tx.clone()),
+            controls: controls(tx.clone()),
             tx,
             rx,
             stop: Default::default(),
-            source: None,
-            display: None,
+            target: Target::None,
             camera: None,
             camera_details: false,
             inputs: [None, None],
@@ -184,40 +208,61 @@ impl App {
         }
     }
     fn select(&mut self, s: Source) {
-        if let Some(old) = self.display.take() {
+        let feed = platform::start(s.clone(), self.prefs.cursor);
+        self.set_target(Target::Video(s, feed));
+    }
+    fn set_target(&mut self, target: Target) {
+        if let Target::Video(_, old) = &self.target {
             old.stop()
         }
         self.textures[0] = Default::default();
+        if !matches!(target, Target::Video(..)) {
+            if let Some(cam) = self.camera.take() {
+                cam.stop()
+            }
+            self.camera_details = false;
+            self.textures[1] = Default::default();
+        }
         self.error = None;
-        self.display = Some(platform::start(s.clone(), self.prefs.cursor));
-        self.source = Some(s);
+        self.target = target;
         self.picker = None;
         for i in 0..2 {
-            if self.inputs[i].is_none() {
-                self.audio(i)
-            }
+            self.audio(i)
         }
     }
     fn audio(&mut self, i: usize) {
-        self.inputs[i] =
-            (self.prefs.levels[i].enabled && self.source.is_some()).then(|| audio::listen(i == 0));
+        if !self.prefs.levels[i].enabled || matches!(self.target, Target::None) {
+            self.inputs[i] = None;
+        } else if self.inputs[i].is_none() {
+            self.inputs[i] = Some(audio::listen(i == 0));
+        }
     }
     fn release(&mut self) {
-        if let Some(feed) = self.display.take() {
-            feed.stop()
-        }
-        if let Some(cam) = self.camera.take() {
-            cam.stop()
-        }
-        self.camera_details = false;
-        self.inputs = [None, None];
-        self.source = None;
-
-        self.textures = Default::default();
+        self.set_target(Target::None);
         self.controls.status(None);
     }
     fn issue(&self) -> Option<String> {
-        self.display.as_ref().and_then(Feed::error)
+        match &self.target {
+            Target::Video(_, display) => display.error(),
+            Target::Audio => {
+                if !self.prefs.levels.iter().any(|level| level.gain() > 0.) {
+                    return Some(
+                        "Enable Computer or Microphone and set its volume above 0%.".into(),
+                    );
+                }
+                // A quiet device is ready even if its meter has never moved.
+                let ready = self
+                    .inputs
+                    .iter()
+                    .zip(self.prefs.levels)
+                    .any(|(input, level)| {
+                        level.gain() > 0.
+                            && input.as_ref().is_some_and(|a| a.track.error().is_none())
+                    });
+                (!ready).then(|| "Waiting for an available audio source.".into())
+            }
+            Target::None => None,
+        }
     }
     fn warning(&self) -> String {
         let mut warnings = Vec::new();
@@ -237,17 +282,24 @@ impl App {
     fn countdown(&mut self) {
         self.prefs.save();
         self.error = None;
-        self.size = video::canvas(self.display.as_ref().unwrap().latest().unwrap().size);
-        self.state = State::Countdown(Instant::now());
         self.encoder = None;
         self.generation += 1;
-        let (tx, size, generation) = (self.tx.clone(), self.size, self.generation);
-        thread::spawn(move || tx.send(Event::Prepared(generation, encode::choose_encoder(size))));
+        if let Target::Video(_, display) = &self.target {
+            let Some(frame) = display.latest() else {
+                return;
+            };
+            self.size = video::canvas(frame.size);
+            let (tx, size, generation) = (self.tx.clone(), self.size, self.generation);
+            thread::spawn(move || {
+                tx.send(Event::Prepared(generation, encode::choose_encoder(size)))
+            });
+        }
+        self.state = State::Countdown(Instant::now());
     }
     fn begin(&mut self, ctx: &egui::Context) {
         self.textures = Default::default();
-        if let Some(msg) = self.issue() {
-            self.error = Some(msg);
+        if self.issue().is_some() {
+            // Setup displays the live issue and clears it if the device recovers.
             self.state = State::Setup;
             return;
         }
@@ -259,28 +311,51 @@ impl App {
                 .map(|input| (input.track.clone(), self.prefs.levels[i].gain()))
         };
         let mixer = Mixer::new(source(0), source(1));
-        let display = self.display.as_ref().unwrap().clone();
-        display.live.store(true, Ordering::Relaxed);
-        if let Some(c) = &self.camera {
-            c.live.store(true, Ordering::Relaxed)
-        }
         self.status = Default::default();
-        let job = encode::Job {
-            status: self.status.clone(),
-            display,
-            camera: self.camera.clone(),
-            overlay: self.prefs.overlay,
-            mixer,
-            stop: self.stop.clone(),
-            size: self.size,
-            encoder: self.encoder.take().unwrap(),
-            dir: encode::folder(),
+        let stop = self.stop.clone();
+        let dir = encode::folder();
+        enum Recording {
+            Audio(encode::AudioJob),
+            Video(encode::Job),
+        }
+        let job = match &self.target {
+            Target::Audio => Recording::Audio(encode::AudioJob {
+                mixer,
+                stop,
+                dir,
+                format: self.prefs.audio_format,
+            }),
+            Target::Video(_, display) => {
+                display.live.store(true, Ordering::Relaxed);
+                if let Some(c) = &self.camera {
+                    c.live.store(true, Ordering::Relaxed)
+                }
+                Recording::Video(encode::Job {
+                    status: self.status.clone(),
+                    display: display.clone(),
+                    camera: self.camera.clone(),
+                    overlay: self.prefs.overlay,
+                    mixer,
+                    stop,
+                    dir,
+                    size: self.size,
+                    encoder: self.encoder.take().unwrap(),
+                })
+            }
+            Target::None => unreachable!("recording needs a target"),
         };
         let tx = self.tx.clone();
         ctx.send_viewport_cmd(VC::Minimized(true));
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            let result = job.record(|t| tx.send(Event::Started(t)), || tx.send(Event::Finishing));
+            let started = |t| tx.send(Event::Started(t));
+            let finishing = || tx.send(Event::Finishing);
+            let result = match job {
+                Recording::Audio(job) => job.record(started, finishing),
+                Recording::Video(job) => {
+                    thread::sleep(Duration::from_millis(300));
+                    job.record(started, finishing)
+                }
+            };
             match result {
                 Ok(saved) => tx.send(Event::Saved(saved)),
                 Err(e) => {
@@ -334,11 +409,10 @@ impl App {
                             updates.pause_restart();
                         }
                     }
-                    if self.prefs.share {
+                    if let Some(frames) = saved.video_frames.filter(|_| self.prefs.share) {
                         self.state = State::Sharing;
                         let tx = self.tx.clone();
                         let path = saved.path.clone();
-                        let frames = saved.frames;
                         thread::spawn(move || match encode::share(&path, frames) {
                             Ok(paths) => tx.send(Event::Shared(paths)),
                             Err(e) => tx.send(Event::Error(format!(
@@ -397,7 +471,9 @@ impl eframe::App for App {
             self.halt();
         }
         if let State::Countdown(at) = self.state {
-            if at.elapsed() >= Duration::from_secs(3) && self.encoder.is_some() {
+            if at.elapsed() >= Duration::from_secs(3)
+                && (matches!(self.target, Target::Audio) || self.encoder.is_some())
+            {
                 self.begin(ctx)
             }
         }
@@ -406,7 +482,7 @@ impl eframe::App for App {
             updates.poll(ctx, self.state);
         }
         let delay = match self.state {
-            State::Setup if self.display.is_some() || self.camera.is_some() => 70,
+            State::Setup if !matches!(self.target, Target::None) || self.camera.is_some() => 70,
             State::Countdown(_) => 60,
             State::Starting | State::Recording(_) => 200,
             _ => 500,

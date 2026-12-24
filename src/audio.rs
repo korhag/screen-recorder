@@ -52,6 +52,15 @@ pub struct Input {
     pub track: Track,
     _keep_alive: mpsc::Sender<()>,
 }
+#[cfg(test)]
+impl Input {
+    pub fn silent() -> Self {
+        Self {
+            track: Track::new(),
+            _keep_alive: mpsc::channel().0,
+        }
+    }
+}
 
 // Output follows the system default. Microphone selection stays with a single
 // concrete endpoint until the user disables it or clears the preview.

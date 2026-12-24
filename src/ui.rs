@@ -6,7 +6,7 @@ use crate::{
         camera::{self, Cause, Status},
         Feed, Picture,
     },
-    App, Source, State,
+    App, State, Target,
 };
 use eframe::egui::{Color32 as C, *};
 use std::{path::Path, sync::Arc};
@@ -61,6 +61,18 @@ fn button(ui: &mut Ui, label: &str, color: C) -> Response {
             .corner_radius(10),
     )
 }
+fn choice(ui: &mut Ui, label: &str, width: f32, selected: bool) -> Response {
+    ui.add_sized(
+        [width, 38.],
+        Button::new(
+            RichText::new(label)
+                .strong()
+                .color(if selected { C::WHITE } else { INK }),
+        )
+        .fill(if selected { PURPLE } else { SOFT })
+        .corner_radius(8),
+    )
+}
 #[derive(Default)]
 pub struct Texture {
     frame: Option<Arc<Picture>>,
@@ -104,7 +116,7 @@ fn preview_without_screen(
     let prompt = if waiting {
         "Waiting for preview…"
     } else {
-        "Choose a screen or window above"
+        "Choose what to record above"
     };
     let caption = if let Some((id, (a, b))) = camera {
         let area = Rect::from_min_max(r.min, r.max - vec2(0., 30.));
@@ -329,16 +341,16 @@ impl App {
         let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let p = ui.painter_at(r);
         p.rect_filled(r, 10, C::from_rgb(28, 31, 47));
-        let screen = self
-            .display
-            .as_ref()
-            .and_then(|f| self.textures[0].update(ui, f, 880));
+        let screen = match &self.target {
+            Target::Video(_, display) => self.textures[0].update(ui, display, 880),
+            _ => None,
+        };
         let camera = self
             .camera
             .as_ref()
             .and_then(|f| self.textures[1].update(ui, f, 480));
         let Some((id, size)) = screen else {
-            preview_without_screen(&p, r, self.source.is_some(), camera);
+            preview_without_screen(&p, r, matches!(self.target, Target::Video(..)), camera);
             return false;
         };
         let (a, b) = video::canvas(size);
@@ -420,34 +432,33 @@ impl App {
         }
     }
     fn setup(&mut self, ui: &mut Ui) {
-        let width = (ui.available_width() - 10.) / 2.;
+        let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
         ui.horizontal(|ui| {
-            for window in [false, true] {
-                let selected = self.source.as_ref().is_some_and(|s| s.window == window);
-                let label = if window {
-                    "App window"
-                } else {
-                    "Entire screen"
-                };
-                if ui
-                    .add_sized(
-                        [width, 38.],
-                        Button::new(RichText::new(label).strong().color(if selected {
-                            C::WHITE
-                        } else {
-                            INK
-                        }))
-                        .fill(if selected { PURPLE } else { SOFT })
-                        .corner_radius(8),
-                    )
-                    .clicked()
-                {
+            for (label, window) in [("Entire screen", false), ("App window", true)] {
+                let selected = matches!(&self.target, Target::Video(s, _) if s.window == window);
+                if choice(ui, label, width, selected).clicked() {
                     self.browse(window)
                 }
             }
+            if choice(
+                ui,
+                "Audio only",
+                width,
+                matches!(self.target, Target::Audio),
+            )
+            .clicked()
+            {
+                self.set_target(Target::Audio);
+            }
         });
-        let ready = self.preview(ui);
-        if let Some(Source { name, .. }) = &self.source {
+        let audio_only = matches!(self.target, Target::Audio);
+        let ready = audio_only || self.preview(ui);
+        let description = match &self.target {
+            Target::Video(source, _) => Some(source.name.as_str()),
+            Target::Audio => Some("Screen and webcam are off"),
+            Target::None => None,
+        };
+        if let Some(name) = description {
             let clear = ui
                 .horizontal(|ui| {
                     let clicked = ui
@@ -475,10 +486,55 @@ impl App {
         ui.separator();
         self.volume(ui, 0);
         self.volume(ui, 1);
+        if audio_only {
+            ui.separator();
+            self.format_picker(ui);
+        } else {
+            self.video_options(ui);
+        }
+        let warning = self.warning();
+        if !warning.is_empty() {
+            ui.colored_label(AMBER, warning);
+        }
+        let issue = self.issue();
+        if let Some(e) = issue.as_ref().or(self.error.as_ref()) {
+            ui.colored_label(RED, e);
+        }
+        ui.add_enabled_ui(ready && issue.is_none(), |ui| {
+            if button(ui, "Start recording", RED).clicked() {
+                self.countdown()
+            }
+        });
+        if self.controls.stop {
+            ui.vertical_centered(|ui| {
+                ui.label(muted(format!("Stop with {}", shortcut(10))));
+            });
+        }
+    }
+    fn format_picker(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let x = ui.cursor().left();
+            ui.label("File format");
+            ui.add_space((x + 117. - ui.cursor().left()).max(0.));
+            let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+            for format in encode::AudioFormat::ALL {
+                let selected = self.prefs.audio_format == format;
+                if choice(ui, format.label(), width, selected).clicked() {
+                    self.prefs.audio_format = format;
+                }
+            }
+        });
+        ui.label(muted(match self.prefs.audio_format {
+            encode::AudioFormat::M4a => "M4A  •  AAC at 160 kbps  •  About 72 MB per hour",
+            encode::AudioFormat::Mp3 => "MP3  •  160 kbps  •  About 72 MB per hour",
+            encode::AudioFormat::Wav => "WAV  •  Uncompressed  •  About 691 MB per hour",
+        }));
+    }
+    fn video_options(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if ui.checkbox(&mut self.prefs.cursor, "Show cursor").changed() {
-                if let Some(s) = self.source.clone() {
-                    self.select(s)
+                if let Target::Video(s, _) = &self.target {
+                    self.select(s.clone())
                 }
             }
             let mut enabled = self.camera.is_some();
@@ -505,24 +561,6 @@ impl App {
         });
         if let Some(feed) = &self.camera {
             camera_status(ui, feed, &mut self.camera_details, true);
-        }
-        let warning = self.warning();
-        if !warning.is_empty() {
-            ui.colored_label(AMBER, warning);
-        }
-        let issue = self.issue();
-        if let Some(e) = issue.as_ref().or(self.error.as_ref()) {
-            ui.colored_label(RED, e);
-        }
-        ui.add_enabled_ui(ready && issue.is_none(), |ui| {
-            if button(ui, "Start recording", RED).clicked() {
-                self.countdown()
-            }
-        });
-        if self.controls.stop {
-            ui.vertical_centered(|ui| {
-                ui.label(muted(format!("Stop with {}", shortcut(10))));
-            });
         }
     }
     fn open(&mut self, path: &Path) {
@@ -652,8 +690,17 @@ impl App {
                                     camera_status(ui, feed, &mut self.camera_details, false);
                                 }
                                 ui.label(RichText::new(sub).size(48.).color(RED));
-                                if let Some(s) = &self.source {
-                                    ui.label(muted(&s.name));
+                                match &self.target {
+                                    Target::Video(s, _) => {
+                                        ui.label(muted(&s.name));
+                                    }
+                                    Target::Audio => {
+                                        ui.label(muted(format!(
+                                            "Audio only  •  {}",
+                                            self.prefs.audio_format.label()
+                                        )));
+                                    }
+                                    Target::None => {}
                                 }
                                 ui.add_space(30.);
                                 if state == State::Finishing {
@@ -679,6 +726,110 @@ impl App {
                     });
             });
     }
+}
+
+#[test]
+fn audio_setup_releases_video_and_preserves_the_format() {
+    use crate::{audio::Input, encode::AudioFormat, Event, Preferences, Source};
+    use eframe::egui;
+
+    let ctx = Context::default();
+    let mut app = App::with_controls(ctx.clone(), Preferences::default(), |_| Default::default());
+    let draw = |app: &mut App, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 560.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw(ctx),
+        )
+    };
+    let label = |output: &FullOutput, text: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.),
+            _ => None,
+        })
+    };
+    let click = |app: &mut App, name: &str| {
+        let pos = label(&draw(app, vec![]), name).unwrap_or_else(|| panic!("Missing {name}"));
+        assert!(pos.x < 440. && pos.y < 516., "{name} at {pos:?}");
+        for pressed in [true, false] {
+            draw(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+
+    let screen = Feed::default();
+    let camera = Feed::default();
+    let video = || {
+        Target::Video(
+            Source {
+                name: "Example screen".into(),
+                #[cfg(windows)]
+                pid: 0,
+                id: 0,
+                window: false,
+            },
+            screen.clone(),
+        )
+    };
+    app.inputs[0] = Some(Input::silent());
+    app.set_target(video());
+    app.camera = Some(camera.clone());
+    click(&mut app, "Audio only");
+    assert!(screen.stopped() && camera.stopped());
+    assert!(matches!(app.target, Target::Audio) && app.camera.is_none());
+    let output = draw(&mut app, vec![]);
+    for text in ["File format", "Computer", "Microphone", "M4A", "MP3", "WAV"] {
+        assert!(label(&output, text).is_some(), "{text}");
+    }
+    for text in ["Webcam", "Show cursor", "Create WhatsApp copy"] {
+        assert!(label(&output, text).is_none(), "{text}");
+    }
+    app.prefs.levels[0].percent = 0;
+    click(&mut app, "Start recording");
+    assert!(app.state == State::Setup);
+    app.prefs.levels[0].percent = 80;
+    assert!(app.issue().is_none());
+    click(&mut app, "WAV");
+    click(&mut app, "Start recording");
+    assert!(matches!(app.state, State::Countdown(_)) && app.encoder.is_none());
+    let saved: Preferences =
+        serde_json::from_slice(&std::fs::read(crate::config()).unwrap()).unwrap();
+    assert_eq!(saved.audio_format, AudioFormat::Wav);
+    assert_eq!(saved.levels[0].percent, 80);
+    app.halt();
+    assert!(app.state == State::Setup && matches!(app.target, Target::Audio));
+
+    // The normal video sharing preference must not trigger an export for audio.
+    assert!(app.prefs.share);
+    app.tx.send(Event::Finishing);
+    app.tx.send(Event::Saved(encode::Saved {
+        path: "test.wav".into(),
+        video_frames: None,
+        note: None,
+        partial: false,
+    }));
+    app.events(&ctx);
+    assert!(app.state == State::Done && app.clips.is_empty());
+    assert!(app.inputs.iter().all(Option::is_none));
+    click(&mut app, "New recording");
+    app.prefs.levels[0].enabled = false;
+    app.set_target(video());
+    let output = draw(&mut app, vec![]);
+    assert!(label(&output, "Create WhatsApp copy").is_some() && app.prefs.share);
+    assert!(label(&output, "File format").is_none());
 }
 
 #[test]
@@ -745,6 +896,6 @@ fn webcam_preview_keeps_the_screen_prompt_and_aspect_ratio() {
     assert!((image.aspect_ratio() - 4. / 3.).abs() < 0.001);
     assert!(image.bottom() <= area.bottom() - 30.);
     assert!(output.shapes.iter().any(|s| matches!(
-        &s.shape, Shape::Text(t) if t.galley.text() == "Choose a screen or window above"
+        &s.shape, Shape::Text(t) if t.galley.text() == "Choose what to record above"
     )));
 }
